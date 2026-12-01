@@ -112,21 +112,23 @@ enum Helper {
 // MARK: - USB probes (no root needed)
 
 enum USBProbe {
-    /// First Apple USB device matching `product`; returns its serial string (or "" if none).
+    /// Serial string of the first Apple USB device with the given product ID and/or
+    /// name ("" if it has none), or nil if there's no such device. Filters in code:
+    /// IOUSBHostDevice matching only honours idVendor together with idProduct.
     private static func appleDevice(productID: Int? = nil, named name: String? = nil) -> String? {
-        guard let match = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? else { return nil }
-        match["idVendor"] = 0x05AC
-        if let productID { match["idProduct"] = productID }
         var it: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS else { return nil }
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it)
+            == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(it) }
         while case let dev = IOIteratorNext(it), dev != 0 {
             defer { IOObjectRelease(dev) }
-            func prop(_ key: String) -> String? {
-                IORegistryEntryCreateCFProperty(dev, key as CFString, nil, 0)?.takeRetainedValue() as? String
+            func prop(_ key: String) -> Any? {
+                IORegistryEntryCreateCFProperty(dev, key as CFString, nil, 0)?.takeRetainedValue()
             }
-            if let name, prop("USB Product Name") != name { continue }
-            return prop("kUSBSerialNumberString") ?? ""
+            guard (prop("idVendor") as? Int) == 0x05AC else { continue }
+            if let productID, (prop("idProduct") as? Int) != productID { continue }
+            if let name, (prop("USB Product Name") as? String) != name { continue }
+            return prop("kUSBSerialNumberString") as? String ?? ""
         }
         return nil
     }
@@ -382,6 +384,9 @@ struct ContentView: View {
     private var detailText: String {
         if model.phase != .idle { return model.message }
         if model.inDFU { return "Restore or revive it in Apple Configurator, or exit DFU to restart it normally." }
+        if model.port != nil {
+            return "Press the button to restart the \(model.kindKnown ? kind.name : "device") in DFU mode."
+        }
         return kind.instructions
     }
 }
