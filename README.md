@@ -4,7 +4,10 @@
 
 One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU mode**. No key combos needed.
 
-<p align="center"><img src="docs/screenshot.png" width="640" alt="DFU Button: ready to send, and a device in DFU mode"></p>
+<p align="center">
+  <img src="docs/main-window.png" width="400" alt="DFU Button with an iPad connected, ready to send">
+  <img src="docs/dfu-panel.png" width="400" alt="DFU panel: Open Apple Configurator or Exit DFU and Restart">
+</p>
 
 ## Install
 
@@ -17,7 +20,7 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
 1. Connect the target with a USB-C cable. The app detects whether it's a Mac or an iPad.
 2. Press **DFU** and confirm with Touch ID.
    - The first time only, macOS asks you to allow DFU Button in **System Settings → General → Login Items & Extensions**.
-3. Once the device is in DFU mode, choose **Open Apple Configurator** or **Exit DFU and Restart**.
+3. Once the device is in DFU mode, the DFU panel (right) offers **Open Apple Configurator** or **Exit DFU and Restart**.
 
 To remove the background helper, choose **DFU Button → Remove Privileged Helper…**.
 
@@ -48,4 +51,4 @@ That makes a signed, notarized DMG. It needs a Developer ID Application certific
 
 MIT, except [`helper/dfu-helper.c`](helper/dfu-helper.c). That file is adapted from macvdmtool (© The Asahi Linux Contributors) and ThunderboltPatcher (© osy86), and stays under [Apache 2.0](helper/LICENSE-APACHE-2.0).
 
-Not affiliated with Apple.
+Full documentation is in the [**wiki**](https://github.com/cmoranhbs/DFU-Button/wiki). Not affiliated with Apple.
