@@ -34,14 +34,14 @@ xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 ||
   xcrun notarytool store-credentials $NOTARY_PROFILE --apple-id <apple-id> --team-id <TEAMID>"
 
 notarize() {   # notarize <file>
-  local out status id
+  local out result id
   print "• notarizing ${1:t} (this usually takes a few minutes)"
   out=$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)
-  status=$(print -r -- "$out" | plutil -extract status raw -)
+  result=$(print -r -- "$out" | plutil -extract status raw -)
   id=$(print -r -- "$out" | plutil -extract id raw -)
-  if [[ "$status" != "Accepted" ]]; then
+  if [[ "$result" != "Accepted" ]]; then
     xcrun notarytool log "$id" --keychain-profile "$NOTARY_PROFILE" >&2 || true
-    die "notarization of ${1:t} ended with status: $status"
+    die "notarization of ${1:t} ended with status: $result"
   fi
 }
 
