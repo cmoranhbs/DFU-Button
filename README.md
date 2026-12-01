@@ -5,7 +5,7 @@
 One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU mode**. No key combos needed.
 
 <p align="center">
-  <img src="docs/main-window.png" width="400" alt="DFU Button with an iPad connected, ready to send">
+  <img src="docs/main-window.png" width="400" alt="DFU Button with a Mac connected, ready to send">
   <img src="docs/dfu-panel.png" width="400" alt="DFU panel: Open Apple Configurator or Exit DFU and Restart">
 </p>
 
