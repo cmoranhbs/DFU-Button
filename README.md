@@ -4,7 +4,7 @@
 
 A one-button macOS utility that reboots a USB-C-connected **Apple Silicon Mac or iPad** into **DFU mode**. You don't need the key-combo dance.
 
-<p align="center"><img src="docs/screenshot.png" width="640" alt="DFU Button: waiting for a device, and a device detected in DFU mode"></p>
+<p align="center"><img src="docs/screenshot.png" width="640" alt="DFU Button: an iPad ready to send, and a device detected in DFU mode"></p>
 
 It sends Apple's vendor-defined USB Power Delivery message to the target through this Mac's own USB-C port controller. This is the same technique as [macvdmtool](https://github.com/AsahiLinux/macvdmtool)'s `dfu` command. When a device is in DFU mode, the app offers two next steps: open Apple Configurator to revive or restore it, or exit DFU and restart it normally.
 

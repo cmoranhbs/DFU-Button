@@ -10,7 +10,8 @@ struct DFUButtonApp: App {
     var body: some Scene {
         WindowGroup("DFU Button") {
             ContentView()
-                .frame(width: 360, height: 440)
+                .frame(width: 360)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .windowResizability(.contentSize)
     }
@@ -277,8 +278,6 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 36, alignment: .top)
                 .padding(.horizontal, 20)
 
-            Spacer(minLength: 0)
-
             if kind == .mac {
                 Link(destination: dfuPortArticle) {
                     Label("Which port is the DFU port?", systemImage: "questionmark.circle")
@@ -288,7 +287,7 @@ struct ContentView: View {
             }
         }
         .padding(.top, 22)
-        .padding(.bottom, 16)
+        .padding(.bottom, 18)
     }
 
     // Normal state: the one big button.
