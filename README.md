@@ -22,7 +22,15 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
    - The first time only, macOS asks you to allow DFU Button in **System Settings → General → Login Items & Extensions**.
 3. Once the device is in DFU mode, the DFU panel (right) offers **Open Apple Configurator** or **Exit DFU and Restart**.
 
-To remove the background helper, choose **DFU Button → Remove Privileged Helper…**.
+## Uninstall
+
+First choose **DFU Button → Remove Privileged Helper…** from the menu bar. Then paste this into Terminal:
+
+```bash
+osascript -e 'quit app "DFU Button"' 2>/dev/null; sudo launchctl bootout system/io.github.cmoranhbs.DFUButton.daemon 2>/dev/null; sudo rm -rf "/Applications/DFU Button.app"; defaults delete io.github.cmoranhbs.DFUButton 2>/dev/null; echo "DFU Button removed."
+```
+
+The command quits the app, unloads the helper, permanently deletes the app and removes its preferences. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
 
 ## How it works
 
