@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 import AppKit
 import IOKit
+import LocalAuthentication
+import ServiceManagement
 import SwiftUI
+import XPC
 
 @main
 struct DFUButtonApp: App {
@@ -14,9 +17,17 @@ struct DFUButtonApp: App {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                if PrivilegedDaemon.available {
+                    Button("Remove Privileged Helper…") { PrivilegedDaemon.uninstallWithConfirmation() }
+                }
+            }
+        }
     }
 }
 
+/// (Only matters for the ad-hoc / AppleScript fallback path, but it's cheap.)
 /// Anything that launches this app (a shell, `launchctl setenv`, …) controls
 /// its environment, and `do shell script` hands that environment to the shell
 /// it runs. Variables such as BASH_ENV, SHELLOPTS/PS4, exported BASH_FUNC_*
@@ -71,7 +82,8 @@ enum Helper {
     "$d/dfu-helper" "$3"; exit 0
     """#.replacingOccurrences(of: "\\\n", with: "")
 
-    /// Privileged run via the standard macOS administrator prompt.
+    /// Fallback for builds without a Developer ID team (ad-hoc dev builds), where
+    /// the SMAppService daemon can't be used: the AppleScript administrator prompt.
     static func runAsAdmin(_ command: String) -> (ok: Bool, message: String) {
         precondition(["dfu", "reboot"].contains(command))
         // Every value reaches the shell as a single argument via `quoted form of`,
@@ -89,7 +101,11 @@ enum Helper {
             if err?[NSAppleScript.errorNumber] as? Int == -128 { return (false, "Cancelled.") }
             return (false, summarize(err?[NSAppleScript.errorMessage] as? String ?? "Unknown error"))
         }
-        let out = result.stringValue ?? ""
+        return parse(result.stringValue ?? "")
+    }
+
+    /// Outcome of a helper run: its last OK:/ERR: line decides.
+    static func parse(_ out: String) -> (ok: Bool, message: String) {
         let ok = out.split(whereSeparator: \.isNewline).last(where: { $0.hasPrefix("OK: ") || $0.hasPrefix("ERR: ") })?
             .hasPrefix("OK: ") ?? false
         return (ok, summarize(out))
@@ -107,6 +123,93 @@ enum Helper {
             return String(line.drop(while: { $0 != " " }).dropFirst())
         }
         return lines.last ?? out
+    }
+}
+
+// MARK: - Privileged daemon (Developer ID builds)
+
+/// The root half of the app: `dfu-daemon`, registered with SMAppService from
+/// Contents/Library/LaunchDaemons and started on demand by launchd. macOS asks
+/// the user to allow it once (System Settings → General → Login Items); after
+/// that, presses need no admin password, only the Touch ID / password check
+/// below. Both ends verify each other's code signature (same bundle family,
+/// same Developer ID team), so nothing else can drive it.
+enum PrivilegedDaemon {
+    static var available: Bool { !buildTeamID.isEmpty }
+    private static var service: SMAppService { SMAppService.daemon(plistName: "\(daemonLabel).plist") }
+
+    enum Readiness { case ready, needsApproval, failed(String) }
+
+    static var isEnabled: Bool { service.status == .enabled }
+
+    /// Registers the daemon if needed. Registration adds it to Login Items;
+    /// until the user allows it there, its status is `.requiresApproval`.
+    static func prepare() -> Readiness {
+        let s = service
+        if s.status == .enabled { return .ready }
+        if s.status != .requiresApproval {
+            do { try s.register() } catch {
+                if s.status != .requiresApproval {
+                    return .failed("Couldn't install the privileged helper: \(error.localizedDescription)")
+                }
+            }
+        }
+        return s.status == .enabled ? .ready : .needsApproval
+    }
+
+    static func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
+
+    static func uninstallWithConfirmation() {
+        let alert = NSAlert()
+        alert.messageText = "Remove the privileged helper?"
+        alert.informativeText = "DFU Button's background helper will be removed from Login Items. " +
+            "It's installed again (and needs your approval again) the next time you press DFU."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do { try service.unregister() } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    /// Sends one command and waits for the daemon's reply (blocking; call off the main thread).
+    static func send(_ command: String) -> (ok: Bool, message: String) {
+        let conn = xpc_connection_create_mach_service(daemonLabel, nil, UInt64(XPC_CONNECTION_MACH_SERVICE_PRIVILEGED))
+        // Only talk to our own daemon, signed by our team.
+        let requirement = "anchor apple generic and identifier \"\(daemonLabel)\" " +
+            "and certificate leaf[subject.OU] = \"\(buildTeamID)\""
+        guard xpc_connection_set_peer_code_signing_requirement(conn, requirement) == 0 else {
+            return (false, "Couldn't set up a secure connection to the helper.")
+        }
+        xpc_connection_set_event_handler(conn) { _ in }
+        xpc_connection_activate(conn)
+        defer { xpc_connection_cancel(conn) }
+
+        let msg = xpc_dictionary_create(nil, nil, 0)
+        xpc_dictionary_set_string(msg, "command", command)
+        let reply = xpc_connection_send_message_with_reply_sync(conn, msg)
+        guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
+              let out = xpc_dictionary_get_string(reply, "output") else {
+            return (false, "Couldn't reach the privileged helper. Check that DFU Button is allowed in " +
+                "System Settings → General → Login Items, then try again.")
+        }
+        return Helper.parse(String(cString: out))
+    }
+}
+
+/// Native Touch ID sheet (falls back to the account password) before each action.
+enum UserPresence {
+    static func confirm(_ reason: String) async -> (ok: Bool, message: String) {
+        let ctx = LAContext()
+        ctx.localizedFallbackTitle = "Use Password…"
+        do {
+            _ = try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            return (true, "")
+        } catch let e as LAError where [.userCancel, .appCancel, .systemCancel].contains(e.code) {
+            return (false, "Cancelled.")
+        } catch {
+            return (false, error.localizedDescription)
+        }
     }
 }
 
@@ -170,7 +273,7 @@ enum DeviceKind {
 
 @MainActor
 final class Model: ObservableObject {
-    enum Phase { case idle, working, success, failure }
+    enum Phase { case idle, working, success, failure, needsApproval }
 
     @Published var port: String?          // e.g. "Port-USB-C@1" when an Apple device is attached
     /// What's attached (or was, before it went into DFU). Defaults to Mac.
@@ -192,6 +295,10 @@ final class Model: ObservableObject {
 
     func refresh() {
         guard phase != .working else { return }
+        // The user just allowed the helper in System Settings.
+        if phase == .needsApproval, PrivilegedDaemon.isEnabled {
+            phase = .idle
+        }
         Task.detached {
             let r = Helper.run("detect")            // "<port>|<product>"
             let dfu = USBProbe.dfuDevice()
@@ -222,16 +329,52 @@ final class Model: ObservableObject {
     func exitDFU() { runPrivileged("reboot", progress: "Rebooting out of DFU…") }
 
     private func runPrivileged(_ command: String, progress: String) {
+        guard PrivilegedDaemon.available else {
+            // Ad-hoc dev build: AppleScript administrator prompt.
+            phase = .working
+            message = progress
+            Task.detached {
+                let r = Helper.runAsAdmin(command)
+                await MainActor.run { self.finish(r) }
+            }
+            return
+        }
+
+        switch PrivilegedDaemon.prepare() {
+        case .ready: break
+        case .needsApproval:
+            phase = .needsApproval
+            message = "One-time setup: allow DFU Button in System Settings → General → Login Items " +
+                "(under “Allow in the Background”), then press the button again."
+            PrivilegedDaemon.openLoginItems()
+            return
+        case .failed(let why):
+            finish((false, why))
+            return
+        }
+
+        let name = kindKnown ? kind.name : "device"
+        let reason = command == "dfu"
+            ? "restart the connected \(name) in DFU mode"
+            : "restart the \(name) out of DFU mode"
         phase = .working
         message = progress
-        Task.detached {
-            let r = Helper.runAsAdmin(command)
-            await MainActor.run {
-                self.phase = r.ok ? .success : .failure
-                self.message = r.message
-                self.refresh()
+        Task {
+            let auth = await UserPresence.confirm(reason)
+            guard auth.ok else {
+                self.phase = auth.message == "Cancelled." ? .idle : .failure
+                self.message = auth.message
+                return
             }
+            let r = await Task.detached { PrivilegedDaemon.send(command) }.value
+            self.finish(r)
         }
+    }
+
+    private func finish(_ r: (ok: Bool, message: String)) {
+        phase = r.ok ? .success : .failure
+        message = r.message
+        refresh()
     }
 }
 
@@ -278,7 +421,10 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, minHeight: 36, alignment: .top)
                 .padding(.horizontal, 20)
 
-            if kind == .mac {
+            if model.phase == .needsApproval {
+                Button("Open Login Items Settings", action: PrivilegedDaemon.openLoginItems)
+                    .controlSize(.large)
+            } else if kind == .mac {
                 Link(destination: dfuPortArticle) {
                     Label("Which port is the DFU port?", systemImage: "questionmark.circle")
                 }

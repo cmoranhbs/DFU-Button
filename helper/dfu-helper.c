@@ -13,7 +13,8 @@
  * Modifications from the original (Apache-2.0 §4(b)): rewritten from C++ to
  * C; reduced to the DFU / reboot paths; added a read-only port listing and
  * automatic selection of the USB-C port an Apple device is attached to;
- * bounded VDM-reply polling; always leaves controller debug mode on exit.
+ * bounded VDM-reply polling; always leaves controller debug mode on exit;
+ * output routed through a sink so the code can also be linked into dfu-daemon.
  *
  * Usage:
  *   dfu-helper detect        print "<port>|<product>" for the Apple device in use (no root)
@@ -22,17 +23,43 @@
  *   dfu-helper reboot        reboot the connected Mac normally  (needs root)
  *
  * Output lines are prefixed for the GUI:  "OK: ...", "ERR: ...", "INFO: ...".
+ *
+ * Built with -DDFU_HELPER_NO_MAIN, this file is linked into dfu-daemon, which
+ * calls dfu_helper_run() and collects the output through a sink callback.
  */
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "dfu-helper.h"
+
+/* ---- output -------------------------------------------------------------- */
+
+static dfu_sink_fn g_sink = NULL;
+static void *g_sink_ctx = NULL;
+
+/* All user-facing output goes through here: stdout for the CLI, the sink for the daemon. */
+static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void out(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    if (g_sink) {
+        char line[512];
+        vsnprintf(line, sizeof line, fmt, ap);
+        g_sink(line, g_sink_ctx);
+    } else {
+        vprintf(fmt, ap);
+    }
+    va_end(ap);
+}
 
 /* ---- AppleHPMLib plug-in interface (from AppleHPMLib.h, osy86) ---------- */
 
@@ -92,13 +119,13 @@ static bool hpm_open(io_service_t svc, HPM *h) {
                                                    &h->plugin, &score);
     if (r != kIOReturnSuccess || !h->plugin) {
         if (!g_quiet)
-            printf("INFO: IOCreatePlugInInterfaceForService failed (0x%08x)\n", r);
+            out("INFO: IOCreatePlugInInterfaceForService failed (0x%08x)\n", r);
         return false;
     }
     HRESULT res = (*h->plugin)->QueryInterface(h->plugin, CFUUIDGetUUIDBytes(kAppleHPMLibInterface),
                                                (LPVOID *)&h->dev);
     if (res != S_OK || !h->dev) {
-        printf("INFO: QueryInterface failed\n");
+        out("INFO: QueryInterface failed\n");
         IODestroyPlugInInterface(h->plugin);
         h->plugin = NULL;
         return false;
@@ -281,7 +308,7 @@ static bool enter_dbma(HPM *h) {
     uint32_t key = unlock_key(); /* little-endian on the wire, like macvdmtool */
     if (hpm_cmd(h, CMD_LOCK, &key, 4) != 0) {
         if (hpm_cmd(h, CMD_GAID, NULL, 0) != 0 || hpm_cmd(h, CMD_LOCK, &key, 4) != 0) {
-            printf("ERR: Could not unlock the USB-C port controller.\n");
+            out("ERR: Could not unlock the USB-C port controller.\n");
             return false;
         }
     }
@@ -289,12 +316,12 @@ static bool enter_dbma(HPM *h) {
     /* From here on, always try to leave debug mode again on close. */
     h->inDBMa = true;
     if (hpm_cmd(h, CMD_DBMA, &on, 1) != 0) {
-        printf("ERR: Could not enter debug mode on the port controller.\n");
+        out("ERR: Could not enter debug mode on the port controller.\n");
         return false;
     }
     mode_string(h, mode);
     if (strcmp(mode, "DBMa") != 0) {
-        printf("ERR: Port controller did not enter debug mode (mode \"%s\").\n", mode);
+        out("ERR: Port controller did not enter debug mode (mode \"%s\").\n", mode);
         return false;
     }
     return true;
@@ -312,7 +339,7 @@ static bool send_vdm(HPM *h, const uint32_t *vdm, size_t words) {
     args[0] = (uint8_t)((3 << 4) | words);
     memcpy(&args[1], vdm, 4 * words);
     if (hpm_cmd(h, CMD_VDMS, args, 1 + 4 * words) != 0) {
-        printf("ERR: Port controller refused to send the message.\n");
+        out("ERR: Port controller refused to send the message.\n");
         return false;
     }
     for (int i = 0; i < 50; i++) {
@@ -323,12 +350,12 @@ static bool send_vdm(HPM *h, const uint32_t *vdm, size_t words) {
             memcpy(&hdr, &rx[1], 4);
             if (hdr == (vdm[0] | 0x40))
                 return true; /* ACK */
-            printf("ERR: Target rejected the request (reply 0x%08x).\n", hdr);
+            out("ERR: Target rejected the request (reply 0x%08x).\n", hdr);
             return false;
         }
         usleep(20000);
     }
-    printf("ERR: No reply from the connected device. Is it an Apple Silicon Mac (on its DFU port) or a USB-C iPad?\n");
+    out("ERR: No reply from the connected device. Is it an Apple Silicon Mac (on its DFU port) or a USB-C iPad?\n");
     return false;
 }
 
@@ -339,11 +366,11 @@ static int cmd_detect(void) {
     int n = list_ports(ports, 16);
     int i = pick_port(ports, n, false);
     if (n == 0)
-        printf("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
+        out("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
     else if (i < 0)
-        printf("ERR: No Apple device connected.\n");
+        out("ERR: No Apple device connected.\n");
     else
-        printf("OK: %s|%s\n", ports[i].name, ports[i].product);
+        out("OK: %s|%s\n", ports[i].name, ports[i].product);
     for (int k = 0; k < n; k++)
         IOObjectRelease(ports[k].svc);
     return i < 0;
@@ -354,7 +381,7 @@ static int cmd_status(void) {
     Port ports[16];
     int n = list_ports(ports, 16);
     if (n == 0) {
-        printf("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
+        out("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
         return 1;
     }
     for (int i = 0; i < n; i++) {
@@ -370,7 +397,7 @@ static int cmd_status(void) {
             mode_string(&h, mode);
             hpm_close(&h);
         }
-        printf("INFO: RID %d  %-18s %-26s mode=%-4s %s\n", p->rid, p->name, conn, mode,
+        out("INFO: RID %d  %-18s %-26s mode=%-4s %s\n", p->rid, p->name, conn, mode,
                p->appleVDM ? "[Apple device]" : "");
         IOObjectRelease(p->svc);
     }
@@ -379,13 +406,13 @@ static int cmd_status(void) {
 
 static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what) {
     if (geteuid() != 0) {
-        printf("ERR: Must run as root.\n");
+        out("ERR: Must run as root.\n");
         return 1;
     }
     Port ports[16];
     int n = list_ports(ports, 16);
     if (n == 0) {
-        printf("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
+        out("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
         return 1;
     }
 
@@ -403,20 +430,20 @@ static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what) {
 
     int rc = 1;
     if (chosen < 0) {
-        printf("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port (or the iPad's USB-C port) "
+        out("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port (or the iPad's USB-C port) "
                "with a USB-C cable and try again.\n");
     } else {
         Port *p = &ports[chosen];
-        printf("INFO: Using %s (RID %d)\n", p->name, p->rid);
+        out("INFO: Using %s (RID %d)\n", p->name, p->rid);
         HPM h;
         if (hpm_open(p->svc, &h)) {
             if (enter_dbma(&h) && send_vdm(&h, vdm, words)) {
-                printf("OK: %s (via %s)\n", what, p->name);
+                out("OK: %s (via %s)\n", what, p->name);
                 rc = 0;
             }
             hpm_close(&h);
         } else {
-            printf("ERR: Could not open the port controller.\n");
+            out("ERR: Could not open the port controller.\n");
         }
     }
     for (int i = 0; i < n; i++)
@@ -425,17 +452,32 @@ static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what) {
     return rc;
 }
 
+int dfu_helper_run(const char *c, dfu_sink_fn sink, void *ctx) {
+    g_sink = sink;
+    g_sink_ctx = ctx;
+    int rc = 2;
+    if (strcmp(c, "detect") == 0)
+        rc = cmd_detect();
+    else if (strcmp(c, "status") == 0)
+        rc = cmd_status();
+    else if (strcmp(c, "dfu") == 0)
+        rc = cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.");
+    else if (strcmp(c, "reboot") == 0)
+        rc = cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.");
+    else
+        out("ERR: Unknown command.\n");
+    g_sink = NULL;
+    g_sink_ctx = NULL;
+    return rc;
+}
+
+#ifndef DFU_HELPER_NO_MAIN
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    const char *c = argc > 1 ? argv[1] : "";
-    if (strcmp(c, "detect") == 0)
-        return cmd_detect();
-    if (strcmp(c, "status") == 0)
-        return cmd_status();
-    if (strcmp(c, "dfu") == 0)
-        return cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.");
-    if (strcmp(c, "reboot") == 0)
-        return cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.");
-    fprintf(stderr, "usage: %s detect|status|dfu|reboot\n", argc > 0 ? argv[0] : "dfu-helper");
-    return 2;
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s detect|status|dfu|reboot\n", argc > 0 ? argv[0] : "dfu-helper");
+        return 2;
+    }
+    return dfu_helper_run(argv[1], NULL, NULL);
 }
+#endif
