@@ -16,7 +16,7 @@
  * bounded VDM-reply polling; always leaves controller debug mode on exit.
  *
  * Usage:
- *   dfu-helper detect        print the USB-C port an Apple device is on (no root)
+ *   dfu-helper detect        print "<port>|<product>" for the Apple device in use (no root)
  *   dfu-helper status        list USB-C ports and what is connected (read-only)
  *   dfu-helper dfu           reboot the connected Mac into DFU  (needs root)
  *   dfu-helper reboot        reboot the connected Mac normally  (needs root)
@@ -170,10 +170,13 @@ static int32_t int_prop(io_registry_entry_t e, CFStringRef key, int32_t dflt) {
 }
 
 /* Walk the service subtree under the port controller to get the port's name
- * ("Port-USB-C@1", "Port-MagSafe 3@1") and whether the partner on the other
- * end speaks Apple VDMs (an AppleUVDM protocol node is published). */
-static void describe_port(io_service_t svc, char *portName, size_t n, bool *appleVDM) {
+ * ("Port-USB-C@1", "Port-MagSafe 3@1"), whether the partner on the other end
+ * speaks Apple VDMs (an AppleUVDM protocol node is published) and, if so, the
+ * product name that node reports for the partner (e.g. "iPad"; may be empty). */
+static void describe_port(io_service_t svc, char *portName, size_t n, bool *appleVDM,
+                          char *product, size_t pn) {
     *appleVDM = false;
+    product[0] = 0;
     snprintf(portName, n, "?");
     io_iterator_t it = 0;
     if (IORegistryEntryCreateIterator(svc, kIOServicePlane, kIORegistryIterateRecursively, &it) !=
@@ -191,8 +194,20 @@ static void describe_port(io_service_t svc, char *portName, size_t n, bool *appl
             snprintf(portName, n, "%s%s%s", nm, loc[0] ? "@" : "", loc);
             gotName = true;
         }
-        if (strcmp(cls, "IOPortTransportProtocolAppleUVDM") == 0)
+        if (strcmp(cls, "IOPortTransportProtocolAppleUVDM") == 0) {
             *appleVDM = true;
+            CFTypeRef pr = IORegistryEntryCreateCFProperty(e, CFSTR("Product"), kCFAllocatorDefault, 0);
+            if (pr) {
+                if (CFGetTypeID(pr) == CFStringGetTypeID() &&
+                    !CFStringGetCString((CFStringRef)pr, product, (CFIndex)pn, kCFStringEncodingUTF8))
+                    product[0] = 0;
+                CFRelease(pr);
+            }
+            /* keep it printable and free of our '|' separator */
+            for (char *c = product; *c; c++)
+                if ((unsigned char)*c < 0x20 || *c == '|')
+                    *c = ' ';
+        }
         IOObjectRelease(e);
     }
     IOObjectRelease(it);
@@ -204,6 +219,7 @@ typedef struct {
     char name[64];
     bool appleVDM;
     bool isMagSafe;
+    char product[64];
 } Port;
 
 static int list_ports(Port *ports, int max) {
@@ -221,7 +237,7 @@ static int list_ports(Port *ports, int max) {
         Port *p = &ports[n++];
         p->svc = s;
         p->rid = int_prop(s, CFSTR("RID"), -1);
-        describe_port(s, p->name, sizeof p->name, &p->appleVDM);
+        describe_port(s, p->name, sizeof p->name, &p->appleVDM, p->product, sizeof p->product);
         p->isMagSafe = strstr(p->name, "MagSafe") != NULL;
     }
     IOObjectRelease(it);
@@ -312,7 +328,7 @@ static bool send_vdm(HPM *h, const uint32_t *vdm, size_t words) {
         }
         usleep(20000);
     }
-    printf("ERR: No reply from the connected device. Is it an Apple Silicon Mac on its DFU port?\n");
+    printf("ERR: No reply from the connected device. Is it an Apple Silicon Mac (on its DFU port) or a USB-C iPad?\n");
     return false;
 }
 
@@ -327,7 +343,7 @@ static int cmd_detect(void) {
     else if (i < 0)
         printf("ERR: No Apple device connected.\n");
     else
-        printf("OK: %s\n", ports[i].name);
+        printf("OK: %s|%s\n", ports[i].name, ports[i].product);
     for (int k = 0; k < n; k++)
         IOObjectRelease(ports[k].svc);
     return i < 0;
@@ -387,7 +403,7 @@ static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what) {
 
     int rc = 1;
     if (chosen < 0) {
-        printf("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port "
+        printf("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port (or the iPad's USB-C port) "
                "with a USB-C cable and try again.\n");
     } else {
         Port *p = &ports[chosen];
@@ -417,9 +433,9 @@ int main(int argc, char **argv) {
     if (strcmp(c, "status") == 0)
         return cmd_status();
     if (strcmp(c, "dfu") == 0)
-        return cmd_vdm(VDM_DFU, 3, "Target Mac is rebooting into DFU mode.");
+        return cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.");
     if (strcmp(c, "reboot") == 0)
-        return cmd_vdm(VDM_REBOOT, 3, "Target Mac is rebooting.");
+        return cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.");
     fprintf(stderr, "usage: %s detect|status|dfu|reboot\n", argc > 0 ? argv[0] : "dfu-helper");
     return 2;
 }

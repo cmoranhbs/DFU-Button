@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import AppKit
+import IOKit
 import SwiftUI
 
 @main
@@ -9,7 +10,7 @@ struct DFUButtonApp: App {
     var body: some Scene {
         WindowGroup("DFU Button") {
             ContentView()
-                .frame(width: 340, height: 405)
+                .frame(width: 360, height: 440)
         }
         .windowResizability(.contentSize)
     }
@@ -108,13 +109,72 @@ enum Helper {
     }
 }
 
-// MARK: - UI
+// MARK: - USB probes (no root needed)
+
+enum USBProbe {
+    /// First Apple USB device matching `product`; returns its serial string (or "" if none).
+    private static func appleDevice(productID: Int? = nil, named name: String? = nil) -> String? {
+        guard let match = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary? else { return nil }
+        match["idVendor"] = 0x05AC
+        if let productID { match["idProduct"] = productID }
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(it) }
+        while case let dev = IOIteratorNext(it), dev != 0 {
+            defer { IOObjectRelease(dev) }
+            func prop(_ key: String) -> String? {
+                IORegistryEntryCreateCFProperty(dev, key as CFString, nil, 0)?.takeRetainedValue() as? String
+            }
+            if let name, prop("USB Product Name") != name { continue }
+            return prop("kUSBSerialNumberString") ?? ""
+        }
+        return nil
+    }
+
+    /// A device in DFU mode enumerates as "Apple Mobile Device (DFU Mode)", USB 05AC:1227.
+    /// Its serial string carries the chip ID, e.g. "CPID:8103 …".
+    static func dfuDevice() -> (found: Bool, chipID: String?) {
+        guard let serial = appleDevice(productID: 0x1227) else { return (false, nil) }
+        let cpid = serial.split(separator: " ").first(where: { $0.hasPrefix("CPID:") })?.dropFirst(5)
+        return (true, cpid.map(String.init))
+    }
+
+    /// A normally booted iPad shows up on USB as "iPad" (a Mac partner doesn't enumerate as USB).
+    static func iPadAttached() -> Bool { appleDevice(named: "iPad") != nil }
+}
+
+// MARK: - Model
+
+enum DeviceKind {
+    case mac, ipad
+    var name: String { self == .mac ? "Mac" : "iPad" }
+
+    /// From the product name the USB-C port reports for the partner ("iPad", …)
+    /// and whether an iPad is enumerated on USB. nil = can't tell.
+    static func identify(product: String?, iPadOnUSB: Bool) -> DeviceKind? {
+        let p = (product ?? "").lowercased()
+        if p.contains("ipad") || iPadOnUSB { return .ipad }
+        if p.contains("mac") { return .mac }
+        return nil
+    }
+    var instructions: String {
+        switch self {
+        case .mac: "Connect the target Mac's DFU port to this Mac with a USB‑C cable, then press the button."
+        case .ipad: "Connect the iPad's USB-C port to this Mac with a USB‑C cable, then press the button."
+        }
+    }
+}
 
 @MainActor
 final class Model: ObservableObject {
     enum Phase { case idle, working, success, failure }
 
     @Published var port: String?          // e.g. "Port-USB-C@1" when an Apple device is attached
+    /// What's attached (or was, before it went into DFU). Defaults to Mac.
+    @Published var kind: DeviceKind = .mac
+    @Published var kindKnown = false
+    @Published var inDFU = false
+    @Published var chipID: String?
     @Published var phase: Phase = .idle
     @Published var message = ""
 
@@ -122,7 +182,7 @@ final class Model: ObservableObject {
 
     init() {
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
@@ -130,16 +190,39 @@ final class Model: ObservableObject {
     func refresh() {
         guard phase != .working else { return }
         Task.detached {
-            let r = Helper.run("detect")
-            await MainActor.run { self.port = r.ok ? r.message : nil }
+            let r = Helper.run("detect")            // "<port>|<product>"
+            let dfu = USBProbe.dfuDevice()
+            let iPadOnUSB = USBProbe.iPadAttached()
+            await MainActor.run {
+                let wasInDFU = self.inDFU
+                let parts = r.message.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                self.port = r.ok ? parts.first.map(String.init) : nil
+                let product = r.ok && parts.count > 1 ? String(parts[1]) : nil
+                if let k = DeviceKind.identify(product: product, iPadOnUSB: iPadOnUSB) {
+                    self.kind = k
+                    self.kindKnown = true
+                } else if !dfu.found && self.port == nil {
+                    // Nothing attached: back to the Mac default. (In DFU, keep what we last saw.)
+                    self.kind = .mac
+                    self.kindKnown = false
+                }
+                // `open "DFU Button.app" --args -PreviewDFUPanel YES` shows the DFU panel (for screenshots).
+                self.inDFU = dfu.found || UserDefaults.standard.bool(forKey: "PreviewDFUPanel")
+                self.chipID = dfu.chipID
+                // Device left (or entered) DFU since the last action: drop the stale result.
+                if wasInDFU != dfu.found, self.phase != .failure { self.phase = .idle }
+            }
         }
     }
 
-    func enterDFU() {
+    func enterDFU() { runPrivileged("dfu", progress: "Sending DFU request…") }
+    func exitDFU() { runPrivileged("reboot", progress: "Rebooting out of DFU…") }
+
+    private func runPrivileged(_ command: String, progress: String) {
         phase = .working
-        message = "Sending DFU request…"
+        message = progress
         Task.detached {
-            let r = Helper.runAsAdmin("dfu")
+            let r = Helper.runAsAdmin(command)
             await MainActor.run {
                 self.phase = r.ok ? .success : .failure
                 self.message = r.message
@@ -149,63 +232,143 @@ final class Model: ObservableObject {
     }
 }
 
+enum Configurator {
+    static let bundleID = "com.apple.configurator.ui"
+    static let storeURL = URL(string: "macappstore://apps.apple.com/app/id1037126344")!
+
+    static var appURL: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) }
+
+    static func open() {
+        if let url = appURL {
+            NSWorkspace.shared.openApplication(at: url, configuration: .init())
+        } else {
+            NSWorkspace.shared.open(storeURL)
+        }
+    }
+}
+
+// MARK: - UI
+
 private let dfuPortArticle = URL(string: "https://support.apple.com/en-us/120694")!
 
 struct ContentView: View {
     @StateObject private var model = Model()
+    private var kind: DeviceKind { model.kind }
 
     var body: some View {
-        VStack(spacing: 22) {
+        VStack(spacing: 18) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(model.port == nil ? Color.secondary.opacity(0.5) : .green)
+                    .fill(statusColor)
                     .frame(width: 9, height: 9)
-                Text(model.port.map { "Apple device on \($0)" } ?? "No Mac connected")
+                Text(statusLine)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
-            Button(action: model.enterDFU) {
-                ZStack {
-                    Circle()
-                        .fill(buttonColor.gradient)
-                        .shadow(color: buttonColor.opacity(0.45), radius: 14, y: 6)
-                    if model.phase == .working {
-                        ProgressView().controlSize(.large).tint(.white)
-                    } else {
-                        VStack(spacing: 6) {
-                            Image(systemName: "power")
-                                .font(.system(size: 44, weight: .semibold))
-                            Text("DFU")
-                                .font(.system(size: 30, weight: .heavy, design: .rounded))
-                        }
-                        .foregroundStyle(.white)
-                    }
-                }
-                .frame(width: 190, height: 190)
-            }
-            .buttonStyle(.plain)
-            .disabled(model.phase == .working)
-            .keyboardShortcut(.defaultAction)
-            .help("Reboot the connected Mac into DFU mode")
+            if model.inDFU { dfuPanel } else { dfuButton }
 
-            Text(statusText)
+            Text(detailText)
                 .font(.callout)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(model.phase == .failure ? .red : .secondary)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .top)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .top)
                 .padding(.horizontal, 20)
 
             Spacer(minLength: 0)
 
-            Link(destination: dfuPortArticle) {
-                Label("Which port is the DFU port?", systemImage: "questionmark.circle")
+            if kind == .mac {
+                Link(destination: dfuPortArticle) {
+                    Label("Which port is the DFU port?", systemImage: "questionmark.circle")
+                }
+                .font(.callout)
+                .help(dfuPortArticle.absoluteString)
             }
-            .font(.callout)
-            .help(dfuPortArticle.absoluteString)
         }
-        .padding(.top, 24)
+        .padding(.top, 22)
         .padding(.bottom, 16)
+    }
+
+    // Normal state: the one big button.
+    private var dfuButton: some View {
+        Button(action: model.enterDFU) {
+            ZStack {
+                Circle()
+                    .fill(buttonColor.gradient)
+                    .shadow(color: buttonColor.opacity(0.45), radius: 14, y: 6)
+                if model.phase == .working {
+                    ProgressView().controlSize(.large).tint(.white)
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "power")
+                            .font(.system(size: 44, weight: .semibold))
+                        Text("DFU")
+                            .font(.system(size: 30, weight: .heavy, design: .rounded))
+                    }
+                    .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 180, height: 180)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.phase == .working)
+        .keyboardShortcut(.defaultAction)
+        .help("Reboot the connected \(kind.name) into DFU mode")
+    }
+
+    // A device is already in DFU mode: offer the ways out / onward.
+    private var dfuPanel: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(Color.green.gradient)
+                    .shadow(color: .green.opacity(0.4), radius: 14, y: 6)
+                if model.phase == .working {
+                    ProgressView().controlSize(.large).tint(.white)
+                } else {
+                    VStack(spacing: 4) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 34, weight: .bold))
+                        Text("IN DFU")
+                            .font(.system(size: 24, weight: .heavy, design: .rounded))
+                    }
+                    .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 130, height: 130)
+
+            VStack(spacing: 8) {
+                Button(action: Configurator.open) {
+                    Label(Configurator.appURL == nil ? "Get Apple Configurator" : "Open Apple Configurator",
+                          systemImage: "arrow.up.forward.app")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut(.defaultAction)
+
+                Button(action: model.exitDFU) {
+                    Label("Exit DFU and Restart", systemImage: "arrow.uturn.backward.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .help("Reboot the device normally")
+            }
+            .controlSize(.large)
+            .disabled(model.phase == .working)
+            .frame(width: 260)
+        }
+    }
+
+    private var statusColor: Color {
+        if model.inDFU { return .green }
+        return model.port == nil ? Color.secondary.opacity(0.5) : .green
+    }
+
+    private var statusLine: String {
+        let name = model.kindKnown ? kind.name : "Device"
+        if model.inDFU {
+            return "\(name) in DFU mode" + (model.chipID.map { " (chip \($0))" } ?? "")
+        }
+        guard let port = model.port else { return "No device connected" }
+        return "\(model.kindKnown ? kind.name : "Apple device") connected on \(port)"
     }
 
     private var buttonColor: Color {
@@ -216,10 +379,9 @@ struct ContentView: View {
         }
     }
 
-    private var statusText: String {
-        if model.phase == .idle {
-            return "Connect the target Mac's DFU port to this Mac with a USB-C cable, then press the button."
-        }
-        return model.message
+    private var detailText: String {
+        if model.phase != .idle { return model.message }
+        if model.inDFU { return "Restore or revive it in Apple Configurator, or exit DFU to restart it normally." }
+        return kind.instructions
     }
 }

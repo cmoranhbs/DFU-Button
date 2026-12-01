@@ -6,6 +6,7 @@ cd "${0:A:h}"
 # Override for your own builds, e.g.
 #   BUNDLE_ID=com.yourorg.dfubutton SIGN_IDENTITY="Developer ID Application: …" ./build.sh
 BUNDLE_ID="${BUNDLE_ID:-local.dfubutton}"
+VERSION="${VERSION:-1.1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"   # "-" = ad-hoc
 SIGN_FLAGS=(--force --options runtime -s "$SIGN_IDENTITY")
 [[ "$SIGN_IDENTITY" != "-" ]] && SIGN_FLAGS+=(--timestamp)   # required for notarization
@@ -13,6 +14,7 @@ SIGN_FLAGS=(--force --options runtime -s "$SIGN_IDENTITY")
 APP="build/DFU Button.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp App/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # regenerate: swift tools/make-icon.swift
 
 echo "• helper"
 clang -O2 -Wall -Wextra -mmacosx-version-min=14.0 -arch arm64 \
@@ -42,8 +44,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>DFU Button</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>NSHumanReadableCopyright</key><string>MIT / Apache-2.0 licensed open source</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>NSHighResolutionCapable</key><true/>
