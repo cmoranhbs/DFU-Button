@@ -11,7 +11,7 @@ One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU m
 
 ## Install
 
-Download the notarized DMG from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest) and drag **DFU Button** to **Applications**.
+Download the notarized DMG for the latest version, **1.3.1**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
 
 You need an Apple Silicon Mac running macOS 14 or later. The target can be an Apple Silicon Mac, connected by its [DFU port](https://support.apple.com/en-us/120694), or a USB-C iPad.
 
@@ -50,13 +50,13 @@ The hardware work runs in a small root helper registered with `SMAppService`:
 That makes an ad-hoc build. It asks for an admin password instead of using the helper.
 
 ```bash
-VERSION=1.2 ./release.sh
+VERSION=1.4 ./release.sh
 ```
 
-That makes a signed, notarized DMG. It needs a Developer ID Application certificate and a `notarytool` keychain profile named `DFUButton`.
+That makes a signed, notarized DMG with a **Licenses** folder; the app also carries both licenses in `Contents/Resources`. It needs a Developer ID Application certificate and a `notarytool` keychain profile named `DFUButton`.
 
 ## License
 
-MIT, except [`helper/dfu-helper.c`](helper/dfu-helper.c). That file is adapted from macvdmtool (© The Asahi Linux Contributors) and ThunderboltPatcher (© osy86), and stays under [Apache 2.0](helper/LICENSE-APACHE-2.0).
+MIT, except [`helper/dfu-helper.c`](helper/dfu-helper.c). That file is adapted from macvdmtool (© The Asahi Linux Contributors) and ThunderboltPatcher (© osy86), and stays under [Apache 2.0](helper/LICENSE-APACHE-2.0). Since 1.3.1, both license texts are included in the download: in the DMG's **Licenses** folder, and inside the app.
 
 Full documentation is in the [**wiki**](https://github.com/cmoranhbs/DFU-Button/wiki). Not affiliated with Apple.
