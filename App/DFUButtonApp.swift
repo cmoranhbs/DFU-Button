@@ -49,7 +49,21 @@ enum Helper {
             ?? (Bundle.main.bundlePath as NSString).appendingPathComponent("Contents/MacOS/dfu-helper")
     }
 
-    /// Unprivileged run (used for `detect`).
+    /// Unprivileged run, full output (used for `list`).
+    static func runRaw(_ arg: String) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = [arg]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return "ERR: Helper missing: \(error.localizedDescription)" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Unprivileged run, summarized.
     static func run(_ arg: String) -> (ok: Bool, message: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
@@ -271,11 +285,35 @@ enum DeviceKind {
     }
 }
 
+/// One device on one of this Mac's USB-C ports, as `dfu-helper list` reports it.
+struct ConnectedDevice: Identifiable, Equatable {
+    let port: String        // "Port-USB-C@2"
+    let name: String        // "Studio Display", "iPad", "Apple device", …
+    let supported: Bool     // an Apple Silicon Mac or USB-C iPad
+    let reason: String      // why not, when unsupported
+    let isTarget: Bool      // the device the DFU button would use
+    var id: String { port }
+
+    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target` lines.
+    static func parse(_ output: String) -> [ConnectedDevice] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            guard line.hasPrefix("DEV: ") else { return nil }
+            let f = line.dropFirst(5).split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false)
+                .map(String.init)
+            guard f.count == 5 else { return nil }
+            return ConnectedDevice(port: f[0], name: f[1], supported: f[2] == "supported",
+                                   reason: f[3], isTarget: f[4] == "target")
+        }
+    }
+}
+
 @MainActor
 final class Model: ObservableObject {
     enum Phase { case idle, working, success, failure, needsApproval }
 
-    @Published var port: String?          // e.g. "Port-USB-C@1" when an Apple device is attached
+    @Published var devices: [ConnectedDevice] = []   // everything on a USB-C port
+    @Published var port: String?          // the DFU target's port, nil if no supported device
+    @Published var targetName: String?    // the DFU target's name, e.g. "iPad", "MacBook Pro"
     /// What's attached (or was, before it went into DFU). Defaults to Mac.
     @Published var kind: DeviceKind = .mac
     @Published var kindKnown = false
@@ -300,15 +338,16 @@ final class Model: ObservableObject {
             phase = .idle
         }
         Task.detached {
-            let r = Helper.run("detect")            // "<port>|<product>"
+            let devices = ConnectedDevice.parse(Helper.runRaw("list"))
             let dfu = USBProbe.dfuDevice()
             let iPadOnUSB = USBProbe.iPadAttached()
             await MainActor.run {
                 let wasInDFU = self.inDFU
-                let parts = r.message.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
-                self.port = r.ok ? parts.first.map(String.init) : nil
-                let product = r.ok && parts.count > 1 ? String(parts[1]) : nil
-                if let k = DeviceKind.identify(product: product, iPadOnUSB: iPadOnUSB) {
+                let target = devices.first(where: \.isTarget)
+                if self.devices != devices { self.devices = devices }
+                self.port = target?.port
+                self.targetName = target.flatMap { $0.name == "Apple device" ? nil : $0.name }
+                if let k = DeviceKind.identify(product: target?.name, iPadOnUSB: iPadOnUSB && target != nil) {
                     self.kind = k
                     self.kindKnown = true
                 } else if !dfu.found && self.port == nil {
@@ -403,14 +442,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 9, height: 9)
-                Text(statusLine)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            statusArea
 
             if model.inDFU { dfuPanel } else { dfuButton }
 
@@ -436,6 +468,55 @@ struct ContentView: View {
         .padding(.bottom, 18)
     }
 
+    // What's connected: one row per device on a USB-C port, unsupported ones flagged.
+    @ViewBuilder private var statusArea: some View {
+        if model.inDFU || model.devices.isEmpty {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 9, height: 9)
+                Text(statusLine)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            VStack(spacing: 6) {
+                ForEach(model.devices) { deviceRow($0) }
+            }
+        }
+    }
+
+    private func deviceRow(_ d: ConnectedDevice) -> some View {
+        let several = model.devices.filter(\.supported).count > 1
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(d.supported ? Color.green : Color.orange)
+                .frame(width: 9, height: 9)
+            Text(d.name)
+                .font(.callout.weight(.medium))
+            Text("on \(d.port)")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            if !d.supported {
+                tag("Not supported", .orange)
+            } else if d.isTarget && several {
+                tag("DFU target", .accentColor)
+            }
+        }
+        .help(d.supported ? (d.isTarget ? "The DFU button restarts this device in DFU mode."
+                                        : "Supported. Disconnect the other device to use this one.")
+                          : "Not supported: \(d.reason).")
+    }
+
+    private func tag(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.15)))
+    }
+
     // Normal state: the one big button.
     private var dfuButton: some View {
         Button(action: model.enterDFU) {
@@ -458,7 +539,7 @@ struct ContentView: View {
             .frame(width: 180, height: 180)
         }
         .buttonStyle(.plain)
-        .disabled(model.phase == .working)
+        .disabled(model.phase == .working || model.port == nil)
         .keyboardShortcut(.defaultAction)
         .help("Reboot the connected \(kind.name) into DFU mode")
     }
@@ -530,7 +611,14 @@ struct ContentView: View {
         if model.phase != .idle { return model.message }
         if model.inDFU { return "Restore or revive it in Apple Configurator, or exit DFU to restart it normally." }
         if model.port != nil {
-            return "Press the button to restart the \(model.kindKnown ? kind.name : "device") in DFU mode."
+            let name = model.targetName ?? (model.kindKnown ? kind.name : "device")
+            return "Press the button to restart the \(name) in DFU mode."
+        }
+        if let u = model.devices.first(where: { !$0.supported }) {
+            let why = u.reason.contains("accessor")
+                ? "The \(u.name) is an accessory, and accessories can't be put into DFU mode."
+                : "The \(u.name) isn't an Apple Silicon Mac or iPad, so it can't be put into DFU mode."
+            return why + " Connect a Mac by its DFU port, or a USB‑C iPad."
         }
         return kind.instructions
     }

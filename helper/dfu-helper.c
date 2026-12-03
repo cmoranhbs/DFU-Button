@@ -14,10 +14,12 @@
  * C; reduced to the DFU / reboot paths; added a read-only port listing and
  * automatic selection of the USB-C port an Apple device is attached to;
  * bounded VDM-reply polling; always leaves controller debug mode on exit;
- * output routed through a sink so the code can also be linked into dfu-daemon.
+ * output routed through a sink so the code can also be linked into dfu-daemon;
+ * names every connected device and only sends DFU to supported ones.
  *
  * Usage:
- *   dfu-helper detect        print "<port>|<product>" for the Apple device in use (no root)
+ *   dfu-helper detect        print "<port>|<name>" for the device dfu would use (no root)
+ *   dfu-helper list          every device on a USB-C port, with name and support (no root)
  *   dfu-helper status        list USB-C ports and what is connected (read-only)
  *   dfu-helper dfu           reboot the connected Mac into DFU  (needs root)
  *   dfu-helper reboot        reboot the connected Mac normally  (needs root)
@@ -196,58 +198,148 @@ static int32_t int_prop(io_registry_entry_t e, CFStringRef key, int32_t dflt) {
     return v;
 }
 
-/* Walk the service subtree under the port controller to get the port's name
- * ("Port-USB-C@1", "Port-MagSafe 3@1"), whether the partner on the other end
- * speaks Apple VDMs (an AppleUVDM protocol node is published) and, if so, the
- * product name that node reports for the partner (e.g. "iPad"; may be empty). */
-static void describe_port(io_service_t svc, char *portName, size_t n, bool *appleVDM,
-                          char *product, size_t pn) {
-    *appleVDM = false;
-    product[0] = 0;
-    snprintf(portName, n, "?");
+typedef enum { SUPPORT_UNKNOWN = 0, SUPPORT_YES, SUPPORT_NO } Support;
+
+typedef struct {
+    io_service_t svc;
+    int32_t rid;
+    char name[64];        /* "Port-USB-C@1" */
+    bool isMagSafe;
+    bool appleVDM;        /* partner speaks Apple VDMs (an AppleUVDM node is published) */
+    char product[64];     /* product name the AppleUVDM node reports, e.g. "iPad", "Studio Display" */
+    char tbVendor[64];    /* Thunderbolt/USB4 identity, e.g. "Apple" / "Studio Display" */
+    char tbModel[64];
+    int32_t pdVendor;     /* USB-PD Discover Identity (SOP): vendor ID, -1 if unknown */
+    int hostCapable;      /* ID header bit 31 "USB communications capable as host": 1, 0, -1 unknown */
+    char label[80];       /* best name for the device on this port, "" if nothing is connected */
+    Support support;      /* can DFU Button put it into DFU mode? */
+    const char *why;      /* short reason when support == SUPPORT_NO */
+} Port;
+
+/* Copies a CFString into buf as printable UTF-8 without our '|' separator, trimmed. */
+static void cf_string(CFTypeRef v, char *buf, size_t n) {
+    buf[0] = 0;
+    if (!v || CFGetTypeID(v) != CFStringGetTypeID() ||
+        !CFStringGetCString((CFStringRef)v, buf, (CFIndex)n, kCFStringEncodingUTF8)) {
+        buf[0] = 0;
+        return;
+    }
+    for (char *c = buf; *c; c++)
+        if ((unsigned char)*c < 0x20 || *c == '|')
+            *c = ' ';
+    size_t len = strlen(buf);
+    while (len && buf[len - 1] == ' ')
+        buf[--len] = 0;
+    char *start = buf;
+    while (*start == ' ')
+        start++;
+    if (start != buf)
+        memmove(buf, start, strlen(start) + 1);
+}
+
+static bool contains_ci(const char *hay, const char *needle) {
+    return hay[0] && strcasestr(hay, needle) != NULL;
+}
+
+/* Walks the service subtree under the port controller: the port's name
+ * ("Port-USB-C@1"), whether the partner speaks Apple VDMs and what it calls
+ * itself, its Thunderbolt identity, and its USB-PD identity header. */
+static void describe_port(Port *p) {
+    p->appleVDM = false;
+    p->product[0] = p->tbVendor[0] = p->tbModel[0] = 0;
+    p->pdVendor = -1;
+    p->hostCapable = -1;
+    snprintf(p->name, sizeof p->name, "?");
+
     io_iterator_t it = 0;
-    if (IORegistryEntryCreateIterator(svc, kIOServicePlane, kIORegistryIterateRecursively, &it) !=
+    if (IORegistryEntryCreateIterator(p->svc, kIOServicePlane, kIORegistryIterateRecursively, &it) !=
         kIOReturnSuccess)
         return;
     io_registry_entry_t e;
     bool gotName = false;
     while ((e = IOIteratorNext(it))) {
-        io_name_t cls = {0}, nm = {0};
+        io_name_t cls = {0};
         IOObjectGetClass(e, cls);
         if (!gotName && strncmp(cls, "AppleHPMInterface", 17) == 0) {
-            io_name_t loc = {0};
+            io_name_t nm = {0}, loc = {0};
             IORegistryEntryGetName(e, nm);
             IORegistryEntryGetLocationInPlane(e, kIOServicePlane, loc);
-            snprintf(portName, n, "%s%s%s", nm, loc[0] ? "@" : "", loc);
+            snprintf(p->name, sizeof p->name, "%s%s%s", nm, loc[0] ? "@" : "", loc);
             gotName = true;
         }
         if (strcmp(cls, "IOPortTransportProtocolAppleUVDM") == 0) {
-            *appleVDM = true;
+            p->appleVDM = true;
             CFTypeRef pr = IORegistryEntryCreateCFProperty(e, CFSTR("Product"), kCFAllocatorDefault, 0);
-            if (pr) {
-                if (CFGetTypeID(pr) == CFStringGetTypeID() &&
-                    !CFStringGetCString((CFStringRef)pr, product, (CFIndex)pn, kCFStringEncodingUTF8))
-                    product[0] = 0;
+            cf_string(pr, p->product, sizeof p->product);
+            if (pr)
                 CFRelease(pr);
-            }
-            /* keep it printable and free of our '|' separator */
-            for (char *c = product; *c; c++)
-                if ((unsigned char)*c < 0x20 || *c == '|')
-                    *c = ' ';
         }
+        CFTypeRef md = IORegistryEntryCreateCFProperty(e, CFSTR("Metadata"), kCFAllocatorDefault, 0);
+        if (md && CFGetTypeID(md) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef d = md;
+            /* Thunderbolt / USB4 router identity */
+            CFTypeRef model = CFDictionaryGetValue(d, CFSTR("Device Model Name"));
+            if (model && !p->tbModel[0]) {
+                cf_string(model, p->tbModel, sizeof p->tbModel);
+                cf_string(CFDictionaryGetValue(d, CFSTR("Device Vendor Name")), p->tbVendor, sizeof p->tbVendor);
+            }
+            /* USB-PD Discover Identity of the port partner (SOP, not the cable's SOP') */
+            if (strcmp(cls, "IOPortTransportComponentCCUSBPDSOP") == 0) {
+                CFTypeRef vid = CFDictionaryGetValue(d, CFSTR("Vendor ID"));
+                if (vid && CFGetTypeID(vid) == CFNumberGetTypeID())
+                    CFNumberGetValue(vid, kCFNumberSInt32Type, &p->pdVendor);
+                CFTypeRef vdos = CFDictionaryGetValue(d, CFSTR("VDOs"));
+                if (vdos && CFGetTypeID(vdos) == CFArrayGetTypeID() && CFArrayGetCount(vdos) > 0) {
+                    CFTypeRef hdr = CFArrayGetValueAtIndex(vdos, 0);
+                    if (CFGetTypeID(hdr) == CFDataGetTypeID() && CFDataGetLength(hdr) >= 4) {
+                        uint32_t idh;
+                        memcpy(&idh, CFDataGetBytePtr(hdr), 4);   /* little-endian */
+                        p->hostCapable = (idh >> 31) & 1;
+                    }
+                }
+            }
+        }
+        if (md)
+            CFRelease(md);
         IOObjectRelease(e);
     }
     IOObjectRelease(it);
-}
 
-typedef struct {
-    io_service_t svc;
-    int32_t rid;
-    char name[64];
-    bool appleVDM;
-    bool isMagSafe;
-    char product[64];
-} Port;
+    /* Best label: what the device calls itself, then its Thunderbolt identity,
+     * then a generic name. */
+    if (p->product[0])
+        snprintf(p->label, sizeof p->label, "%s", p->product);
+    else if (p->tbModel[0])
+        snprintf(p->label, sizeof p->label, "%s%s%s",
+                 (p->tbVendor[0] && strcasecmp(p->tbVendor, "Apple") != 0) ? p->tbVendor : "",
+                 (p->tbVendor[0] && strcasecmp(p->tbVendor, "Apple") != 0) ? " " : "", p->tbModel);
+    else if (p->appleVDM || p->pdVendor == 0x05AC)
+        snprintf(p->label, sizeof p->label, "Apple device");
+    else if (p->pdVendor > 0)
+        snprintf(p->label, sizeof p->label, "USB-C device");
+    else
+        p->label[0] = 0;   /* nothing connected (or nothing that identifies itself) */
+
+    /* Supported = an Apple Silicon Mac or USB-C iPad (or iPhone): an Apple VDM
+     * partner that can act as a USB host. Displays, adapters, docks and other
+     * accessories are USB devices only (ID header bit 31 clear). */
+    p->why = NULL;
+    if (!p->label[0] || p->isMagSafe) {
+        p->support = SUPPORT_UNKNOWN;
+    } else if (!p->appleVDM) {
+        p->support = SUPPORT_NO;
+        p->why = "not an Apple Mac or iPad";
+    } else if (p->hostCapable == 0) {
+        p->support = SUPPORT_NO;
+        p->why = "accessories can't be put into DFU mode";
+    } else if (contains_ci(p->label, "display") || contains_ci(p->label, "adapter") ||
+               contains_ci(p->label, "dock") || contains_ci(p->label, "hub") || contains_ci(p->label, "cable")) {
+        p->support = SUPPORT_NO;
+        p->why = "accessories can't be put into DFU mode";
+    } else {
+        p->support = SUPPORT_YES;
+    }
+}
 
 static int list_ports(Port *ports, int max) {
     io_iterator_t it = 0;
@@ -262,25 +354,35 @@ static int list_ports(Port *ports, int max) {
             continue;
         }
         Port *p = &ports[n++];
+        memset(p, 0, sizeof *p);
         p->svc = s;
         p->rid = int_prop(s, CFSTR("RID"), -1);
-        describe_port(s, p->name, sizeof p->name, &p->appleVDM, p->product, sizeof p->product);
+        describe_port(p);
         p->isMagSafe = strstr(p->name, "MagSafe") != NULL;
+        if (p->isMagSafe) {
+            p->label[0] = 0;
+            p->support = SUPPORT_UNKNOWN;
+        }
     }
     IOObjectRelease(it);
     return n;
 }
 
-/* Port selection shared by `detect` and `dfu`, so the port the app shows is
- * the port that gets used: USB-C (never MagSafe) ports whose partner speaks
- * Apple VDMs, RID 0 first (macvdmtool's default), then in registry order.
- * `requireConnected` additionally checks the controller's connection bit,
- * which needs root. Returns an index into `ports`, or -1. */
-static int pick_port(Port *ports, int n, bool requireConnected) {
-    for (int pass = 0; pass < 2; pass++) {
+/* Port selection shared by `detect`, `list` and `dfu`, so the device the app
+ * marks as the target is the one that gets the request: USB-C (never MagSafe)
+ * ports with a supported device, RID 0 first (macvdmtool's default), then in
+ * registry order. With `anyApple`, unsupported Apple VDM partners qualify too
+ * (after supported ones); `reboot` uses that so a device in DFU, whose identity
+ * may differ, can always be restarted. `requireConnected` additionally checks
+ * the controller's connection bit, which needs root. Returns an index or -1. */
+static int pick_port(Port *ports, int n, bool requireConnected, bool anyApple) {
+    for (int pass = 0; pass < (anyApple ? 4 : 2); pass++) {
         for (int i = 0; i < n; i++) {
             Port *p = &ports[i];
-            if (p->isMagSafe || !p->appleVDM || (pass == 0) != (p->rid == 0))
+            bool wantSupported = pass < 2;
+            if (p->isMagSafe || !p->appleVDM || (pass % 2 == 0) != (p->rid == 0))
+                continue;
+            if (wantSupported ? p->support != SUPPORT_YES : p->support == SUPPORT_YES)
                 continue;
             if (!requireConnected)
                 return i;
@@ -359,21 +461,59 @@ static bool send_vdm(HPM *h, const uint32_t *vdm, size_t words) {
     return false;
 }
 
-/* Read-only, works without root: is an Apple device on a USB-C port? */
+/* The first unsupported device that is connected, for error messages. */
+static const Port *first_unsupported(const Port *ports, int n) {
+    for (int i = 0; i < n; i++)
+        if (ports[i].support == SUPPORT_NO)
+            return &ports[i];
+    return NULL;
+}
+
+/* Read-only, works without root: the device `dfu` would use. */
 static int cmd_detect(void) {
     g_quiet = true;
     Port ports[16];
     int n = list_ports(ports, 16);
-    int i = pick_port(ports, n, false);
+    int i = pick_port(ports, n, false, false);
+    const Port *u = first_unsupported(ports, n);
     if (n == 0)
         out("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
-    else if (i < 0)
-        out("ERR: No Apple device connected.\n");
+    else if (i >= 0)
+        out("OK: %s|%s\n", ports[i].name, ports[i].label);
+    else if (u)
+        out("ERR: %s on %s is not supported: %s.\n", u->label, u->name, u->why);
     else
-        out("OK: %s|%s\n", ports[i].name, ports[i].product);
+        out("ERR: No Apple device connected.\n");
     for (int k = 0; k < n; k++)
         IOObjectRelease(ports[k].svc);
     return i < 0;
+}
+
+/* Read-only, works without root: every device on a USB-C port, one line each:
+ *   DEV: <port>|<label>|supported|unsupported|<reason>|target
+ * "target" marks the device `dfu` would use. Ends with "OK: <count>". */
+static int cmd_list(void) {
+    g_quiet = true;
+    Port ports[16];
+    int n = list_ports(ports, 16);
+    int target = pick_port(ports, n, false, false);
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        const Port *p = &ports[i];
+        if (p->label[0]) {
+            out("DEV: %s|%s|%s|%s|%s\n", p->name, p->label,
+                p->support == SUPPORT_YES ? "supported" : "unsupported",
+                p->why ? p->why : "", i == target ? "target" : "");
+            count++;
+        }
+        IOObjectRelease(p->svc);
+    }
+    if (n == 0) {
+        out("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
+        return 1;
+    }
+    out("OK: %d\n", count);
+    return 0;
 }
 
 static int cmd_status(void) {
@@ -397,14 +537,18 @@ static int cmd_status(void) {
             mode_string(&h, mode);
             hpm_close(&h);
         }
-        out("INFO: RID %d  %-18s %-26s mode=%-4s %s\n", p->rid, p->name, conn, mode,
-               p->appleVDM ? "[Apple device]" : "");
+        char what[160] = "";
+        if (p->label[0])
+            snprintf(what, sizeof what, "%s%s  (pd-vendor %04x, usb-host %s)", p->label,
+                     p->support == SUPPORT_YES ? "" : " [not supported]", p->pdVendor < 0 ? 0 : p->pdVendor,
+                     p->hostCapable < 0 ? "?" : p->hostCapable ? "yes" : "no");
+        out("INFO: RID %d  %-18s %-26s mode=%-4s %s\n", p->rid, p->name, conn, mode, what);
         IOObjectRelease(p->svc);
     }
     return 0;
 }
 
-static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what) {
+static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what, bool anyApple) {
     if (geteuid() != 0) {
         out("ERR: Must run as root.\n");
         return 1;
@@ -426,10 +570,14 @@ static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what) {
     sigaddset(&block, SIGQUIT);
     sigprocmask(SIG_BLOCK, &block, &prev);
 
-    int chosen = pick_port(ports, n, true);
+    int chosen = pick_port(ports, n, true, anyApple);
+    const Port *u = first_unsupported(ports, n);
 
     int rc = 1;
-    if (chosen < 0) {
+    if (chosen < 0 && u) {
+        out("ERR: %s on %s can't be put into DFU mode (%s). Connect an Apple Silicon Mac by its DFU port, "
+            "or a USB-C iPad.\n", u->label, u->name, u->why);
+    } else if (chosen < 0) {
         out("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port (or the iPad's USB-C port) "
                "with a USB-C cable and try again.\n");
     } else {
@@ -458,12 +606,14 @@ int dfu_helper_run(const char *c, dfu_sink_fn sink, void *ctx) {
     int rc = 2;
     if (strcmp(c, "detect") == 0)
         rc = cmd_detect();
+    else if (strcmp(c, "list") == 0)
+        rc = cmd_list();
     else if (strcmp(c, "status") == 0)
         rc = cmd_status();
     else if (strcmp(c, "dfu") == 0)
-        rc = cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.");
+        rc = cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.", false);
     else if (strcmp(c, "reboot") == 0)
-        rc = cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.");
+        rc = cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.", true);
     else
         out("ERR: Unknown command.\n");
     g_sink = NULL;
@@ -475,7 +625,7 @@ int dfu_helper_run(const char *c, dfu_sink_fn sink, void *ctx) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 2) {
-        fprintf(stderr, "usage: %s detect|status|dfu|reboot\n", argc > 0 ? argv[0] : "dfu-helper");
+        fprintf(stderr, "usage: %s detect|list|status|dfu|reboot\n", argc > 0 ? argv[0] : "dfu-helper");
         return 2;
     }
     return dfu_helper_run(argv[1], NULL, NULL);

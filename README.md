@@ -17,7 +17,7 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
 
 ## Use
 
-1. Connect the target with a USB-C cable. The app detects whether it's a Mac or an iPad.
+1. Connect the target with a USB-C cable. The app lists every connected device by name, and marks anything that isn't a Mac or iPad, such as a display or dock, as **Not supported**.
 2. Press **DFU** and confirm with Touch ID.
    - The first time only, macOS asks you to allow DFU Button in **System Settings → General → Login Items & Extensions**.
 3. Once the device is in DFU mode, the DFU panel (right) offers **Open Apple Configurator** or **Exit DFU and Restart**.
