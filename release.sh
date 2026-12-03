@@ -66,7 +66,16 @@ rm -rf "$STAGE" "$DMG"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/DFU Button.app"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -quiet -volname "DFU Button" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG"
+# hdiutil occasionally fails with "Resource busy" (e.g. while a volume of the
+# same name is mounted), so retry a few times and show its errors.
+for attempt in 1 2 3; do
+  hdiutil create -volname "DFU Button" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" 2>&1 |
+    grep -v "is deprecated" && [[ -f "$DMG" ]] && break
+  [[ -f "$DMG" ]] && break
+  (( attempt == 3 )) && die "hdiutil could not create $DMG"
+  print "  hdiutil failed, retrying ($attempt/3)…"
+  sleep 3
+done
 rm -rf "$STAGE"
 codesign --force --timestamp -s "$SIGN_IDENTITY" "$DMG"
 notarize "$DMG"
