@@ -23,6 +23,9 @@ APP="build/DFU Button.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/gen
 cp App/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # regenerate: swift tools/make-icon.swift
+# Licenses travel with the app: MIT for the project, Apache-2.0 for helper/dfu-helper.c.
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp helper/LICENSE-APACHE-2.0 "$APP/Contents/Resources/LICENSE-APACHE-2.0.txt"
 CFLAGS=(-O2 -Wall -Wextra -mmacosx-version-min=14.0 -arch arm64)
 
 echo "• helper"

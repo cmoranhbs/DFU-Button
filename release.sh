@@ -59,13 +59,16 @@ notarize "$ZIP"
 xcrun stapler staple "$APP"
 rm -f "$ZIP"
 
-# 2. Drag-to-Applications disk image, signed, notarized and stapled.
+# 2. Drag-to-Applications disk image with a Licenses folder, signed, notarized and stapled.
 print "• disk image"
 STAGE="build/dmg"
 rm -rf "$STAGE" "$DMG"
 mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/DFU Button.app"
 ln -s /Applications "$STAGE/Applications"
+mkdir -p "$STAGE/Licenses"
+cp LICENSE "$STAGE/Licenses/LICENSE (MIT).txt"
+cp helper/LICENSE-APACHE-2.0 "$STAGE/Licenses/LICENSE-APACHE-2.0 (dfu-helper).txt"
 # hdiutil occasionally fails with "Resource busy" (e.g. while a volume of the
 # same name is mounted), so retry a few times and show its errors.
 for attempt in 1 2 3; do
