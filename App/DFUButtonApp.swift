@@ -435,6 +435,9 @@ enum Configurator {
 // MARK: - UI
 
 private let dfuPortArticle = URL(string: "https://support.apple.com/en-us/120694")!
+/// Apple's own short link for Studio Display firmware recovery (the one the display shows
+/// in recovery mode); it opens "If an error occurred while updating your Apple Studio Display".
+private let studioDisplayArticle = URL(string: "https://support.apple.com/display/restore")!
 
 struct ContentView: View {
     @StateObject private var model = Model()
@@ -456,12 +459,22 @@ struct ContentView: View {
             if model.phase == .needsApproval {
                 Button("Open Login Items Settings", action: PrivilegedDaemon.openLoginItems)
                     .controlSize(.large)
-            } else if kind == .mac {
-                Link(destination: dfuPortArticle) {
-                    Label("Which port is the DFU port?", systemImage: "questionmark.circle")
+            } else {
+                VStack(spacing: 8) {
+                    if hasStudioDisplay {
+                        Link(destination: studioDisplayArticle) {
+                            Label("Studio Display firmware help from Apple", systemImage: "display")
+                        }
+                        .help("Apple: If an error occurred while updating your Apple Studio Display")
+                    }
+                    if kind == .mac {
+                        Link(destination: dfuPortArticle) {
+                            Label("Which port is the DFU port?", systemImage: "questionmark.circle")
+                        }
+                        .help(dfuPortArticle.absoluteString)
+                    }
                 }
                 .font(.callout)
-                .help(dfuPortArticle.absoluteString)
             }
         }
         .padding(.top, 22)
@@ -585,6 +598,10 @@ struct ContentView: View {
         }
     }
 
+    private var hasStudioDisplay: Bool {
+        model.devices.contains { $0.name.localizedCaseInsensitiveContains("Studio Display") }
+    }
+
     private var statusColor: Color {
         if model.inDFU { return .green }
         return model.port == nil ? Color.secondary.opacity(0.5) : .green
@@ -618,7 +635,8 @@ struct ContentView: View {
             let why = u.reason.contains("accessor")
                 ? "The \(u.name) is an accessory, and accessories can't be put into DFU mode."
                 : "The \(u.name) isn't an Apple Silicon Mac or iPad, so it can't be put into DFU mode."
-            return why + " Connect a Mac by its DFU port, or a USB‑C iPad."
+            let display = hasStudioDisplay ? " To fix a Studio Display's own firmware, see Apple's instructions below." : ""
+            return why + " Connect a Mac by its DFU port, or a USB‑C iPad." + display
         }
         return kind.instructions
     }
