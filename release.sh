@@ -15,7 +15,7 @@ set -euo pipefail
 cd "${0:A:h}"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-export VERSION="${VERSION:-1.3}"
+export VERSION="${VERSION:-1.3.1}"
 export BUNDLE_ID="${BUNDLE_ID:-io.github.cmoranhbs.DFUButton}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-DFUButton}"
 
