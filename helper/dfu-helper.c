@@ -21,8 +21,9 @@
  *   dfu-helper detect        print "<port>|<name>" for the device dfu would use (no root)
  *   dfu-helper list          every device on a USB-C port, with name and support (no root)
  *   dfu-helper status        list USB-C ports and what is connected (read-only)
- *   dfu-helper dfu           reboot the connected Mac into DFU  (needs root)
- *   dfu-helper reboot        reboot the connected Mac normally  (needs root)
+ *   dfu-helper check-dfu|check-reboot [port]  which device dfu / reboot would use (no root)
+ *   dfu-helper dfu [port]    reboot the connected Mac or iPad into DFU (needs root)
+ *   dfu-helper reboot [port] reboot it normally, e.g. out of DFU      (needs root)
  *
  * Output lines are prefixed for the GUI:  "OK: ...", "ERR: ...", "INFO: ...".
  *
@@ -211,6 +212,10 @@ typedef struct {
     char tbModel[64];
     int32_t pdVendor;     /* USB-PD Discover Identity (SOP): vendor ID, -1 if unknown */
     int hostCapable;      /* ID header bit 31 "USB communications capable as host": 1, 0, -1 unknown */
+    io_string_t ifacePath;/* IOService path of the port's AppleHPMInterface entry */
+    char usbName[64];     /* name of an Apple USB device on this port, e.g. "iPad" */
+    bool inDFU;           /* an "Apple Mobile Device (DFU Mode)" (05AC:1227) is on this port */
+    char chip[16];        /* its CPID, e.g. "8103" */
     char label[80];       /* best name for the device on this port, "" if nothing is connected */
     Support support;      /* can DFU Button put it into DFU mode? */
     const char *why;      /* short reason when support == SUPPORT_NO */
@@ -265,6 +270,8 @@ static void describe_port(Port *p) {
             IORegistryEntryGetName(e, nm);
             IORegistryEntryGetLocationInPlane(e, kIOServicePlane, loc);
             snprintf(p->name, sizeof p->name, "%s%s%s", nm, loc[0] ? "@" : "", loc);
+            if (IORegistryEntryGetPath(e, kIOServicePlane, p->ifacePath) != kIOReturnSuccess)
+                p->ifacePath[0] = 0;
             gotName = true;
         }
         if (strcmp(cls, "IOPortTransportProtocolAppleUVDM") == 0) {
@@ -304,16 +311,22 @@ static void describe_port(Port *p) {
         IOObjectRelease(e);
     }
     IOObjectRelease(it);
+}
 
-    /* Best label: what the device calls itself, then its Thunderbolt identity,
-     * then a generic name. */
+/* Names the port's device and decides whether it's supported. Runs after
+ * attach_usb(), so the USB name and DFU state are known. */
+static void classify_port(Port *p) {
+    /* Best label: what the device calls itself, then its USB name, then its
+     * Thunderbolt identity, then a generic name. */
     if (p->product[0])
         snprintf(p->label, sizeof p->label, "%s", p->product);
+    else if (p->usbName[0])
+        snprintf(p->label, sizeof p->label, "%s", p->usbName);
     else if (p->tbModel[0])
         snprintf(p->label, sizeof p->label, "%s%s%s",
                  (p->tbVendor[0] && strcasecmp(p->tbVendor, "Apple") != 0) ? p->tbVendor : "",
                  (p->tbVendor[0] && strcasecmp(p->tbVendor, "Apple") != 0) ? " " : "", p->tbModel);
-    else if (p->appleVDM || p->pdVendor == 0x05AC)
+    else if (p->appleVDM || p->pdVendor == 0x05AC || p->inDFU)
         snprintf(p->label, sizeof p->label, "Apple device");
     else if (p->pdVendor > 0)
         snprintf(p->label, sizeof p->label, "USB-C device");
@@ -326,6 +339,8 @@ static void describe_port(Port *p) {
     p->why = NULL;
     if (!p->label[0] || p->isMagSafe) {
         p->support = SUPPORT_UNKNOWN;
+    } else if (p->inDFU) {
+        p->support = SUPPORT_YES;   /* it's in DFU, so it's a DFU-capable device */
     } else if (!p->appleVDM) {
         p->support = SUPPORT_NO;
         p->why = "not an Apple Mac or iPad";
@@ -339,6 +354,83 @@ static void describe_port(Port *p) {
     } else {
         p->support = SUPPORT_YES;
     }
+}
+
+/* DFU-mode devices that couldn't be linked to a USB-C port (filled by list_ports). */
+static char g_unmappedDFU[4][16];
+static int g_nUnmappedDFU = 0;
+
+/* Links Apple USB devices to their USB-C port. Each USB controller port entry
+ * (e.g. "usb-drd0-port-hs") carries a "UsbIOPort" property with the IOService
+ * path of the USB-C port it serves; a USB device sits below that entry. */
+static void attach_usb(Port *ports, int n) {
+    g_nUnmappedDFU = 0;
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it) !=
+        kIOReturnSuccess)
+        return;
+    io_service_t d;
+    while ((d = IOIteratorNext(it))) {
+        if (int_prop(d, CFSTR("idVendor"), -1) != 0x05AC) {
+            IOObjectRelease(d);
+            continue;
+        }
+        bool dfu = int_prop(d, CFSTR("idProduct"), -1) == 0x1227;
+
+        /* Walk up to the controller port entry that names our USB-C port. */
+        char usbPort[sizeof(io_string_t)] = "";
+        io_registry_entry_t cur = d;
+        IOObjectRetain(cur);
+        for (int depth = 0; depth < 16 && cur; depth++) {
+            CFTypeRef v = IORegistryEntryCreateCFProperty(cur, CFSTR("UsbIOPort"), kCFAllocatorDefault, 0);
+            if (v) {
+                if (CFGetTypeID(v) == CFStringGetTypeID() &&
+                    !CFStringGetCString(v, usbPort, sizeof usbPort, kCFStringEncodingUTF8))
+                    usbPort[0] = 0;
+                CFRelease(v);
+            }
+            if (usbPort[0])
+                break;
+            io_registry_entry_t parent = 0;
+            kern_return_t kr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
+            IOObjectRelease(cur);
+            cur = kr == KERN_SUCCESS ? parent : 0;
+        }
+        if (cur)
+            IOObjectRelease(cur);
+
+        Port *p = NULL;
+        for (int i = 0; i < n && usbPort[0]; i++)
+            if (ports[i].ifacePath[0] && strcmp(ports[i].ifacePath, usbPort) == 0)
+                p = &ports[i];
+
+        if (dfu) {
+            char serial[256], chip[16] = "";
+            CFTypeRef sv = IORegistryEntryCreateCFProperty(d, CFSTR("kUSBSerialNumberString"), kCFAllocatorDefault, 0);
+            cf_string(sv, serial, sizeof serial);
+            if (sv)
+                CFRelease(sv);
+            const char *c = strstr(serial, "CPID:");
+            if (c && sscanf(c + 5, "%15[0-9A-Fa-f]", chip) != 1)
+                chip[0] = 0;
+            if (p) {
+                p->inDFU = true;
+                snprintf(p->chip, sizeof p->chip, "%s", chip);
+            } else if (g_nUnmappedDFU < 4) {
+                snprintf(g_unmappedDFU[g_nUnmappedDFU++], sizeof g_unmappedDFU[0], "%s", chip);
+            }
+        } else if (p && !p->usbName[0]) {
+            char name[64];
+            CFTypeRef nv = IORegistryEntryCreateCFProperty(d, CFSTR("USB Product Name"), kCFAllocatorDefault, 0);
+            cf_string(nv, name, sizeof name);
+            if (nv)
+                CFRelease(nv);
+            if (name[0] && !contains_ci(name, "hub"))
+                snprintf(p->usbName, sizeof p->usbName, "%s", name);
+        }
+        IOObjectRelease(d);
+    }
+    IOObjectRelease(it);
 }
 
 static int list_ports(Port *ports, int max) {
@@ -359,12 +451,16 @@ static int list_ports(Port *ports, int max) {
         p->rid = int_prop(s, CFSTR("RID"), -1);
         describe_port(p);
         p->isMagSafe = strstr(p->name, "MagSafe") != NULL;
-        if (p->isMagSafe) {
-            p->label[0] = 0;
-            p->support = SUPPORT_UNKNOWN;
-        }
     }
     IOObjectRelease(it);
+    attach_usb(ports, n);
+    for (int i = 0; i < n; i++) {
+        classify_port(&ports[i]);
+        if (ports[i].isMagSafe) {
+            ports[i].label[0] = 0;
+            ports[i].support = SUPPORT_UNKNOWN;
+        }
+    }
     return n;
 }
 
@@ -383,6 +479,8 @@ static int pick_port(Port *ports, int n, bool requireConnected, bool anyApple) {
             if (p->isMagSafe || !p->appleVDM || (pass % 2 == 0) != (p->rid == 0))
                 continue;
             if (wantSupported ? p->support != SUPPORT_YES : p->support == SUPPORT_YES)
+                continue;
+            if (!anyApple && p->inDFU)
                 continue;
             if (!requireConnected)
                 return i;
@@ -490,8 +588,10 @@ static int cmd_detect(void) {
 }
 
 /* Read-only, works without root: every device on a USB-C port, one line each:
- *   DEV: <port>|<label>|supported|unsupported|<reason>|target
- * "target" marks the device `dfu` would use. Ends with "OK: <count>". */
+ *   DEV: <port>|<label>|supported|unsupported|<reason>|target|dfu|<chip>
+ * "target" marks the device `dfu` would use by default, "dfu" a device that is
+ * in DFU mode (with its chip ID). A DFU device that can't be linked to a port
+ * is reported as "DFU: <chip>". Ends with "OK: <count>". */
 static int cmd_list(void) {
     g_quiet = true;
     Port ports[16];
@@ -501,9 +601,9 @@ static int cmd_list(void) {
     for (int i = 0; i < n; i++) {
         const Port *p = &ports[i];
         if (p->label[0]) {
-            out("DEV: %s|%s|%s|%s|%s\n", p->name, p->label,
+            out("DEV: %s|%s|%s|%s|%s|%s|%s\n", p->name, p->label,
                 p->support == SUPPORT_YES ? "supported" : "unsupported",
-                p->why ? p->why : "", i == target ? "target" : "");
+                p->why ? p->why : "", i == target ? "target" : "", p->inDFU ? "dfu" : "", p->chip);
             count++;
         }
         IOObjectRelease(p->svc);
@@ -512,6 +612,8 @@ static int cmd_list(void) {
         out("ERR: No USB-C port controllers found (Apple Silicon host required).\n");
         return 1;
     }
+    for (int k = 0; k < g_nUnmappedDFU; k++)
+        out("DFU: %s\n", g_unmappedDFU[k]);
     out("OK: %d\n", count);
     return 0;
 }
@@ -537,10 +639,11 @@ static int cmd_status(void) {
             mode_string(&h, mode);
             hpm_close(&h);
         }
-        char what[160] = "";
+        char what[200] = "";
         if (p->label[0])
-            snprintf(what, sizeof what, "%s%s  (pd-vendor %04x, usb-host %s)", p->label,
-                     p->support == SUPPORT_YES ? "" : " [not supported]", p->pdVendor < 0 ? 0 : p->pdVendor,
+            snprintf(what, sizeof what, "%s%s%s  (pd-vendor %04x, usb-host %s)", p->label,
+                     p->support == SUPPORT_YES ? "" : " [not supported]", p->inDFU ? " [in DFU]" : "",
+                     p->pdVendor < 0 ? 0 : p->pdVendor,
                      p->hostCapable < 0 ? "?" : p->hostCapable ? "yes" : "no");
         out("INFO: RID %d  %-18s %-26s mode=%-4s %s\n", p->rid, p->name, conn, mode, what);
         IOObjectRelease(p->svc);
@@ -548,7 +651,78 @@ static int cmd_status(void) {
     return 0;
 }
 
-static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what, bool anyApple) {
+/* Chooses the port for `dfu` / `reboot`. With `want` (a port name such as
+ * "Port-USB-C@2"), that port is validated; otherwise one is picked, and
+ * `reboot` refuses to guess when more than one device could be meant.
+ * Returns an index or -1 (after printing why). Needs root (connection bit). */
+static int choose_port(Port *ports, int n, const char *want, bool isReboot, bool requireConnected) {
+    if (want && want[0]) {
+        for (int i = 0; i < n; i++) {
+            Port *p = &ports[i];
+            if (strcmp(p->name, want) != 0)
+                continue;
+            if (!p->label[0] || p->isMagSafe) {
+                out("ERR: Nothing is connected to %s any more.\n", want);
+                return -1;
+            }
+            if (!isReboot && p->support != SUPPORT_YES) {
+                out("ERR: %s on %s can't be put into DFU mode (%s).\n", p->label, p->name,
+                    p->why ? p->why : "not supported");
+                return -1;
+            }
+            if (!isReboot && p->inDFU) {
+                out("ERR: %s on %s is already in DFU mode.\n", p->label, p->name);
+                return -1;
+            }
+            if (isReboot && !p->appleVDM && !p->inDFU) {
+                out("ERR: %s on %s isn't an Apple device that can be restarted this way.\n", p->label, p->name);
+                return -1;
+            }
+            return i;
+        }
+        out("ERR: There is no port named %s.\n", want);
+        return -1;
+    }
+
+    if (!isReboot) {
+        int i = pick_port(ports, n, requireConnected, false);
+        const Port *u = first_unsupported(ports, n);
+        if (i < 0 && u)
+            out("ERR: %s on %s can't be put into DFU mode (%s). Connect an Apple Silicon Mac by its DFU port, "
+                "or a USB-C iPad.\n", u->label, u->name, u->why);
+        else if (i < 0)
+            out("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port (or the iPad's "
+                "USB-C port) with a USB-C cable and try again.\n");
+        return i;
+    }
+
+    /* reboot without a port: the one device in DFU, or the only Apple device. */
+    int inDFU = -1, nDFU = 0, apple = -1, nApple = 0;
+    for (int i = 0; i < n; i++) {
+        if (ports[i].isMagSafe)
+            continue;
+        if (ports[i].inDFU) {
+            inDFU = i;
+            nDFU++;
+        }
+        if (ports[i].appleVDM || ports[i].inDFU) {
+            apple = i;
+            nApple++;
+        }
+    }
+    if (nDFU == 1 && g_nUnmappedDFU == 0)
+        return inDFU;
+    if (nApple == 1 && nDFU + g_nUnmappedDFU <= 1)
+        return apple;
+    if (nApple == 0)
+        out("ERR: No Apple device found on any USB-C port.\n");
+    else
+        out("ERR: More than one device is connected, so it isn't clear which one to restart. Name the port "
+            "(e.g. reboot Port-USB-C@1), or disconnect the other devices.\n");
+    return -1;
+}
+
+static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what, bool isReboot, const char *want) {
     if (geteuid() != 0) {
         out("ERR: Must run as root.\n");
         return 1;
@@ -570,22 +744,17 @@ static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what, bool any
     sigaddset(&block, SIGQUIT);
     sigprocmask(SIG_BLOCK, &block, &prev);
 
-    int chosen = pick_port(ports, n, true, anyApple);
-    const Port *u = first_unsupported(ports, n);
-
     int rc = 1;
-    if (chosen < 0 && u) {
-        out("ERR: %s on %s can't be put into DFU mode (%s). Connect an Apple Silicon Mac by its DFU port, "
-            "or a USB-C iPad.\n", u->label, u->name, u->why);
-    } else if (chosen < 0) {
-        out("ERR: No Apple device found on any USB-C port. Connect the target Mac's DFU port (or the iPad's USB-C port) "
-               "with a USB-C cable and try again.\n");
-    } else {
+    int chosen = choose_port(ports, n, want, isReboot, true);
+    if (chosen >= 0) {
         Port *p = &ports[chosen];
         out("INFO: Using %s (RID %d)\n", p->name, p->rid);
         HPM h;
         if (hpm_open(p->svc, &h)) {
-            if (enter_dbma(&h) && send_vdm(&h, vdm, words)) {
+            uint8_t b[64];
+            if (!(hpm_read(&h, REG_CONN, b) && (b[0] & 1))) {
+                out("ERR: Nothing is connected to %s any more.\n", p->name);
+            } else if (enter_dbma(&h) && send_vdm(&h, vdm, words)) {
                 out("OK: %s (via %s)\n", what, p->name);
                 rc = 0;
             }
@@ -600,7 +769,26 @@ static int cmd_vdm(const uint32_t *vdm, size_t words, const char *what, bool any
     return rc;
 }
 
-int dfu_helper_run(const char *c, dfu_sink_fn sink, void *ctx) {
+/* Read-only, works without root: which device `dfu` / `reboot` would use
+ * (prints "OK: <port>|<label>"), or why it would refuse. Sends nothing. */
+static int cmd_check(const char *verb, const char *want) {
+    g_quiet = true;
+    bool isReboot = strcmp(verb, "reboot") == 0;
+    if (!isReboot && strcmp(verb, "dfu") != 0) {
+        out("ERR: Usage: check dfu|reboot [port]\n");
+        return 2;
+    }
+    Port ports[16];
+    int n = list_ports(ports, 16);
+    int i = choose_port(ports, n, want, isReboot, false);
+    if (i >= 0)
+        out("OK: %s|%s\n", ports[i].name, ports[i].label);
+    for (int k = 0; k < n; k++)
+        IOObjectRelease(ports[k].svc);
+    return i < 0;
+}
+
+int dfu_helper_run(const char *c, const char *port, dfu_sink_fn sink, void *ctx) {
     g_sink = sink;
     g_sink_ctx = ctx;
     int rc = 2;
@@ -608,12 +796,16 @@ int dfu_helper_run(const char *c, dfu_sink_fn sink, void *ctx) {
         rc = cmd_detect();
     else if (strcmp(c, "list") == 0)
         rc = cmd_list();
+    else if (strcmp(c, "check-dfu") == 0)
+        rc = cmd_check("dfu", port);
+    else if (strcmp(c, "check-reboot") == 0)
+        rc = cmd_check("reboot", port);
     else if (strcmp(c, "status") == 0)
         rc = cmd_status();
     else if (strcmp(c, "dfu") == 0)
-        rc = cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.", false);
+        rc = cmd_vdm(VDM_DFU, 3, "Target is rebooting into DFU mode.", false, port);
     else if (strcmp(c, "reboot") == 0)
-        rc = cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.", true);
+        rc = cmd_vdm(VDM_REBOOT, 3, "Target is rebooting.", true, port);
     else
         out("ERR: Unknown command.\n");
     g_sink = NULL;
@@ -625,9 +817,9 @@ int dfu_helper_run(const char *c, dfu_sink_fn sink, void *ctx) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 2) {
-        fprintf(stderr, "usage: %s detect|list|status|dfu|reboot\n", argc > 0 ? argv[0] : "dfu-helper");
+        fprintf(stderr, "usage: %s detect|list|status|check-dfu [port]|check-reboot [port]|dfu [port]|reboot [port]\n", argc > 0 ? argv[0] : "dfu-helper");
         return 2;
     }
-    return dfu_helper_run(argv[1], NULL, NULL);
+    return dfu_helper_run(argv[1], argc > 2 ? argv[2] : NULL, NULL, NULL);
 }
 #endif

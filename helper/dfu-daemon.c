@@ -4,7 +4,8 @@
 //
 // Registered by the app with SMAppService (Contents/Library/LaunchDaemons) and
 // launched on demand by launchd, as root. It listens on a Mach service and
-// accepts exactly two requests, {"command": "dfu" | "reboot"}, only from a peer
+// accepts exactly two requests, {"command": "dfu" | "reboot", "port": <optional
+// USB-C port name>}, only from a peer
 // whose code signature satisfies DFU_CLIENT_REQUIREMENT: the DFU Button app
 // signed by the same Developer ID team. Everything else is rejected by XPC
 // before it reaches this code. It exits after a short idle period.
@@ -13,6 +14,7 @@
 // -DDFU_HELPER_NO_MAIN), so no other executable is ever run as root.
 
 #include <dispatch/dispatch.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xpc/xpc.h>
@@ -40,6 +42,23 @@ static void collect(const char *line, void *ctx) {
     }
 }
 
+/* A USB-C port name as the helper reports it, e.g. "Port-USB-C@2": short, and
+ * only letters, digits, space, '-', '@' and '.'. NULL/empty means "not given". */
+static bool valid_port_name(const char *s) {
+    if (!s || !s[0])
+        return true;
+    size_t n = strlen(s);
+    if (n >= 64)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ' ||
+              c == '-' || c == '@' || c == '.'))
+            return false;
+    }
+    return true;
+}
+
 static void rearm_idle_timer(void) {
     dispatch_source_set_timer(g_idle, dispatch_time(DISPATCH_TIME_NOW, IDLE_EXIT_SECONDS * NSEC_PER_SEC),
                               DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
@@ -56,10 +75,13 @@ static void handle_request(xpc_connection_t peer, xpc_object_t msg) {
     out.data[0] = 0;
     int rc = 2;
     const char *cmd = xpc_dictionary_get_string(msg, "command");
-    if (cmd && (strcmp(cmd, "dfu") == 0 || strcmp(cmd, "reboot") == 0))
-        rc = dfu_helper_run(cmd, collect, &out);
-    else
+    const char *port = xpc_dictionary_get_string(msg, "port");
+    if (!cmd || !(strcmp(cmd, "dfu") == 0 || strcmp(cmd, "reboot") == 0))
         collect("ERR: Unsupported request.\n", &out);
+    else if (!valid_port_name(port))
+        collect("ERR: Invalid port name.\n", &out);
+    else
+        rc = dfu_helper_run(cmd, (port && port[0]) ? port : NULL, collect, &out);
 
     xpc_dictionary_set_string(reply, "output", out.data);
     xpc_dictionary_set_int64(reply, "status", rc);

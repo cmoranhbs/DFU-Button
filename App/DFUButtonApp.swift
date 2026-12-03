@@ -78,7 +78,7 @@ enum Helper {
     }
 
     /// Root-side wrapper, run as `env -i PATH=… /bin/sh -c <this> dfubutton $1 $2 $3`
-    /// with $1 = helper path, $2 = expected SHA-256, $3 = helper command.
+    /// with $1 = helper path, $2 = expected SHA-256, $3 = helper command, $4 = port (may be empty).
     ///
     /// The app bundle is writable by the logged-in user, so the helper is never
     /// executed in place: its bytes are copied (size-capped, regular files only)
@@ -93,20 +93,23 @@ enum Helper {
     /usr/bin/head -c 4194304 "$1" > "$d/dfu-helper" && /bin/chmod 0700 "$d/dfu-helper" || { echo "ERR: Could not copy the helper."; exit 0; }; \
     s=$(/usr/bin/openssl dgst -sha256 -r "$d/dfu-helper" | /usr/bin/cut -d " " -f 1); \
     if [ "$s" != "$2" ]; then echo "ERR: The bundled helper failed its integrity check. Rebuild the app."; exit 0; fi; \
-    "$d/dfu-helper" "$3"; exit 0
+    "$d/dfu-helper" "$3" ${4:+"$4"}; exit 0
     """#.replacingOccurrences(of: "\\\n", with: "")
 
     /// Fallback for builds without a Developer ID team (ad-hoc dev builds), where
     /// the SMAppService daemon can't be used: the AppleScript administrator prompt.
-    static func runAsAdmin(_ command: String) -> (ok: Bool, message: String) {
+    static func runAsAdmin(_ command: String, port: String?) -> (ok: Bool, message: String) {
         precondition(["dfu", "reboot"].contains(command))
+        let port = port ?? ""
+        guard isValidPortName(port) else { return (false, "Invalid port name.") }
         // Every value reaches the shell as a single argument via `quoted form of`,
         // never by string interpolation into shell code.
         let source = """
         do shell script "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -c " & quoted form of \(appleScriptLiteral(rootScript)) & \
         " dfubutton " & quoted form of \(appleScriptLiteral(path)) & \
         " " & quoted form of \(appleScriptLiteral(helperSHA256)) & \
-        " " & quoted form of \(appleScriptLiteral(command)) \
+        " " & quoted form of \(appleScriptLiteral(command)) & \
+        " " & quoted form of \(appleScriptLiteral(port)) \
         with prompt "DFU Button needs to talk to the USB-C port controller." \
         with administrator privileges
         """
@@ -116,6 +119,11 @@ enum Helper {
             return (false, summarize(err?[NSAppleScript.errorMessage] as? String ?? "Unknown error"))
         }
         return parse(result.stringValue ?? "")
+    }
+
+    /// Same rule as the daemon: a port name like "Port-USB-C@2", or empty.
+    static func isValidPortName(_ s: String) -> Bool {
+        s.count < 64 && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || " -@.".contains($0)) }
     }
 
     /// Outcome of a helper run: its last OK:/ERR: line decides.
@@ -187,7 +195,7 @@ enum PrivilegedDaemon {
     }
 
     /// Sends one command and waits for the daemon's reply (blocking; call off the main thread).
-    static func send(_ command: String) -> (ok: Bool, message: String) {
+    static func send(_ command: String, port: String?) -> (ok: Bool, message: String) {
         let conn = xpc_connection_create_mach_service(daemonLabel, nil, UInt64(XPC_CONNECTION_MACH_SERVICE_PRIVILEGED))
         // Only talk to our own daemon, signed by our team.
         let requirement = "anchor apple generic and identifier \"\(daemonLabel)\" " +
@@ -201,6 +209,7 @@ enum PrivilegedDaemon {
 
         let msg = xpc_dictionary_create(nil, nil, 0)
         xpc_dictionary_set_string(msg, "command", command)
+        if let port, !port.isEmpty { xpc_dictionary_set_string(msg, "port", port) }
         let reply = xpc_connection_send_message_with_reply_sync(conn, msg)
         guard xpc_get_type(reply) == XPC_TYPE_DICTIONARY,
               let out = xpc_dictionary_get_string(reply, "output") else {
@@ -227,53 +236,16 @@ enum UserPresence {
     }
 }
 
-// MARK: - USB probes (no root needed)
-
-enum USBProbe {
-    /// Serial string of the first Apple USB device with the given product ID and/or
-    /// name ("" if it has none), or nil if there's no such device. Filters in code:
-    /// IOUSBHostDevice matching only honours idVendor together with idProduct.
-    private static func appleDevice(productID: Int? = nil, named name: String? = nil) -> String? {
-        var it: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &it)
-            == KERN_SUCCESS else { return nil }
-        defer { IOObjectRelease(it) }
-        while case let dev = IOIteratorNext(it), dev != 0 {
-            defer { IOObjectRelease(dev) }
-            func prop(_ key: String) -> Any? {
-                IORegistryEntryCreateCFProperty(dev, key as CFString, nil, 0)?.takeRetainedValue()
-            }
-            guard (prop("idVendor") as? Int) == 0x05AC else { continue }
-            if let productID, (prop("idProduct") as? Int) != productID { continue }
-            if let name, (prop("USB Product Name") as? String) != name { continue }
-            return prop("kUSBSerialNumberString") as? String ?? ""
-        }
-        return nil
-    }
-
-    /// A device in DFU mode enumerates as "Apple Mobile Device (DFU Mode)", USB 05AC:1227.
-    /// Its serial string carries the chip ID, e.g. "CPID:8103 …".
-    static func dfuDevice() -> (found: Bool, chipID: String?) {
-        guard let serial = appleDevice(productID: 0x1227) else { return (false, nil) }
-        let cpid = serial.split(separator: " ").first(where: { $0.hasPrefix("CPID:") })?.dropFirst(5)
-        return (true, cpid.map(String.init))
-    }
-
-    /// A normally booted iPad shows up on USB as "iPad" (a Mac partner doesn't enumerate as USB).
-    static func iPadAttached() -> Bool { appleDevice(named: "iPad") != nil }
-}
-
 // MARK: - Model
 
 enum DeviceKind {
     case mac, ipad
     var name: String { self == .mac ? "Mac" : "iPad" }
 
-    /// From the product name the USB-C port reports for the partner ("iPad", …)
-    /// and whether an iPad is enumerated on USB. nil = can't tell.
-    static func identify(product: String?, iPadOnUSB: Bool) -> DeviceKind? {
-        let p = (product ?? "").lowercased()
-        if p.contains("ipad") || iPadOnUSB { return .ipad }
+    /// From a device's name ("iPad", "MacBook Pro", …). nil = can't tell.
+    static func identify(_ name: String?) -> DeviceKind? {
+        let p = (name ?? "").lowercased()
+        if p.contains("ipad") { return .ipad }
         if p.contains("mac") { return .mac }
         return nil
     }
@@ -287,22 +259,34 @@ enum DeviceKind {
 
 /// One device on one of this Mac's USB-C ports, as `dfu-helper list` reports it.
 struct ConnectedDevice: Identifiable, Equatable {
-    let port: String        // "Port-USB-C@2"
+    let port: String        // "Port-USB-C@2"; "" for a DFU device not linked to a port
     let name: String        // "Studio Display", "iPad", "Apple device", …
-    let supported: Bool     // an Apple Silicon Mac or USB-C iPad
+    let supported: Bool     // an Apple Silicon Mac or USB-C iPad (or a device in DFU)
     let reason: String      // why not, when unsupported
-    let isTarget: Bool      // the device the DFU button would use
-    var id: String { port }
+    let isTarget: Bool      // the helper's default DFU target
+    let inDFU: Bool         // in DFU mode right now
+    let chip: String        // its chip ID while in DFU, e.g. "8103"
+    var id: String { port.isEmpty ? "dfu:\(chip)" : port }
+    var linked: Bool { !port.isEmpty }
+    /// "USB-C 2" from "Port-USB-C@2".
+    var portLabel: String {
+        port.replacingOccurrences(of: "Port-", with: "").replacingOccurrences(of: "@", with: " ")
+    }
 
-    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target` lines.
+    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target|dfu|<chip>`
+    /// and `DFU: <chip>` (a DFU device that couldn't be linked to a port).
     static func parse(_ output: String) -> [ConnectedDevice] {
         output.split(whereSeparator: \.isNewline).compactMap { line in
+            if line.hasPrefix("DFU: ") {
+                return ConnectedDevice(port: "", name: "A device", supported: true, reason: "",
+                                       isTarget: false, inDFU: true, chip: String(line.dropFirst(5)))
+            }
             guard line.hasPrefix("DEV: ") else { return nil }
-            let f = line.dropFirst(5).split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false)
+            let f = line.dropFirst(5).split(separator: "|", maxSplits: 6, omittingEmptySubsequences: false)
                 .map(String.init)
-            guard f.count == 5 else { return nil }
-            return ConnectedDevice(port: f[0], name: f[1], supported: f[2] == "supported",
-                                   reason: f[3], isTarget: f[4] == "target")
+            guard f.count == 7 else { return nil }
+            return ConnectedDevice(port: f[0], name: f[1], supported: f[2] == "supported", reason: f[3],
+                                   isTarget: f[4] == "target", inDFU: f[5] == "dfu", chip: f[6])
         }
     }
 }
@@ -311,24 +295,58 @@ struct ConnectedDevice: Identifiable, Equatable {
 final class Model: ObservableObject {
     enum Phase { case idle, working, success, failure, needsApproval }
 
-    @Published var devices: [ConnectedDevice] = []   // everything on a USB-C port
-    @Published var port: String?          // the DFU target's port, nil if no supported device
-    @Published var targetName: String?    // the DFU target's name, e.g. "iPad", "MacBook Pro"
-    /// What's attached (or was, before it went into DFU). Defaults to Mac.
-    @Published var kind: DeviceKind = .mac
-    @Published var kindKnown = false
-    @Published var inDFU = false
-    @Published var chipID: String?
+    @Published private(set) var devices: [ConnectedDevice] = []   // everything on a USB-C port
+    @Published private(set) var selectedID: String?                // the device the window acts on
     @Published var phase: Phase = .idle
     @Published var message = ""
 
+    private var userChoice: String?          // set when the user clicks a device
+    private var names: [String: String] = [:] // last real name seen on each port
+    private var missing: [String: Int] = [:]  // refreshes a port has been empty
     private var timer: Timer?
+
+    var selected: ConnectedDevice? { devices.first { $0.id == selectedID } }
+    /// Devices the window can act on: supported ones, including those in DFU.
+    var selectable: [ConnectedDevice] { devices.filter(\.supported) }
+    /// `open "DFU Button.app" --args -PreviewDFUPanel YES` shows the DFU panel (for screenshots).
+    var previewDFU: Bool { UserDefaults.standard.bool(forKey: "PreviewDFUPanel") }
+    var selectedInDFU: Bool { selected.map { $0.inDFU || previewDFU } ?? false }
+    var kind: DeviceKind { DeviceKind.identify(selected.map(displayName)) ?? .mac }
 
     init() {
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+    }
+
+    /// The device's name, remembered from before it went into DFU if it no longer reports one.
+    func displayName(_ d: ConnectedDevice) -> String {
+        if !d.linked { return "A device" }
+        if d.name != "Apple device" { return d.name }
+        return names[d.port] ?? d.name
+    }
+
+    /// For sentences: "iPad", "MacBook Pro" or "device".
+    func shortName(_ d: ConnectedDevice?) -> String {
+        guard let d else { return "device" }
+        let n = displayName(d)
+        return n == "Apple device" || n == "A device" ? "device" : n
+    }
+
+    /// Exit DFU only goes where it's unambiguous: the DFU device is linked to its port,
+    /// or it's the only Apple device connected.
+    var canExitDFU: Bool {
+        guard let s = selected, s.inDFU || previewDFU else { return false }
+        if s.linked { return true }
+        return devices.filter { $0.linked && $0.supported }.count <= 1 && devices.filter { !$0.linked }.count == 1
+    }
+
+    func select(_ d: ConnectedDevice) {
+        guard d.supported, phase != .working, d.id != selectedID else { return }
+        userChoice = d.id
+        selectedID = d.id
+        if phase != .needsApproval { phase = .idle }
     }
 
     func refresh() {
@@ -338,42 +356,62 @@ final class Model: ObservableObject {
             phase = .idle
         }
         Task.detached {
-            let devices = ConnectedDevice.parse(Helper.runRaw("list"))
-            let dfu = USBProbe.dfuDevice()
-            let iPadOnUSB = USBProbe.iPadAttached()
-            await MainActor.run {
-                let wasInDFU = self.inDFU
-                let target = devices.first(where: \.isTarget)
-                if self.devices != devices { self.devices = devices }
-                self.port = target?.port
-                self.targetName = target.flatMap { $0.name == "Apple device" ? nil : $0.name }
-                if let k = DeviceKind.identify(product: target?.name, iPadOnUSB: iPadOnUSB && target != nil) {
-                    self.kind = k
-                    self.kindKnown = true
-                } else if !dfu.found && self.port == nil {
-                    // Nothing attached: back to the Mac default. (In DFU, keep what we last saw.)
-                    self.kind = .mac
-                    self.kindKnown = false
-                }
-                // `open "DFU Button.app" --args -PreviewDFUPanel YES` shows the DFU panel (for screenshots).
-                self.inDFU = dfu.found || UserDefaults.standard.bool(forKey: "PreviewDFUPanel")
-                self.chipID = dfu.chipID
-                // Device left (or entered) DFU since the last action: drop the stale result.
-                if wasInDFU != dfu.found, self.phase != .failure { self.phase = .idle }
-            }
+            let found = ConnectedDevice.parse(Helper.runRaw("list"))
+            await MainActor.run { self.update(found) }
         }
     }
 
-    func enterDFU() { runPrivileged("dfu", progress: "Sending DFU request…") }
-    func exitDFU() { runPrivileged("reboot", progress: "Rebooting out of DFU…") }
+    private func update(_ found: [ConnectedDevice]) {
+        let before = selected
 
-    private func runPrivileged(_ command: String, progress: String) {
+        // Remember names per port, so a device in DFU keeps its name; forget a port's
+        // name once it has been empty for a couple of refreshes (a different device may come next).
+        for d in found where d.linked {
+            missing[d.port] = nil
+            if d.name != "Apple device" { names[d.port] = d.name }
+        }
+        for port in names.keys where !found.contains(where: { $0.port == port }) {
+            missing[port, default: 0] += 1
+            if missing[port, default: 0] >= 3 { names[port] = nil; missing[port] = nil }
+        }
+        if devices != found { devices = found }
+
+        // Keep the user's choice while it's still there; otherwise: a device in DFU,
+        // then the helper's default target, then any supported device.
+        let ids = Set(selectable.map(\.id))
+        if let c = userChoice, !ids.contains(c) { userChoice = nil }
+        let id = userChoice
+            ?? found.first(where: { $0.inDFU && $0.linked })?.id
+            ?? found.first(where: { !$0.linked })?.id
+            ?? found.first(where: \.isTarget)?.id
+            ?? selectable.first?.id
+        if selectedID != id { selectedID = id }
+
+        // The selected device changed, or entered or left DFU: drop the stale result.
+        let after = selected
+        if before?.id != after?.id || before?.inDFU != after?.inDFU, phase == .success {
+            phase = .idle
+        }
+    }
+
+    func enterDFU() {
+        guard let s = selected, s.linked, !s.inDFU else { return }
+        runPrivileged("dfu", port: s.port, name: shortName(s), progress: "Sending DFU request…")
+    }
+
+    func exitDFU() {
+        guard let s = selected, canExitDFU else { return }
+        runPrivileged("reboot", port: s.linked ? s.port : nil, name: shortName(s),
+                      progress: "Restarting the \(shortName(s))…")
+    }
+
+    private func runPrivileged(_ command: String, port: String?, name: String, progress: String) {
         guard PrivilegedDaemon.available else {
             // Ad-hoc dev build: AppleScript administrator prompt.
             phase = .working
             message = progress
             Task.detached {
-                let r = Helper.runAsAdmin(command)
+                let r = Helper.runAsAdmin(command, port: port)
                 await MainActor.run { self.finish(r) }
             }
             return
@@ -392,10 +430,7 @@ final class Model: ObservableObject {
             return
         }
 
-        let name = kindKnown ? kind.name : "device"
-        let reason = command == "dfu"
-            ? "restart the connected \(name) in DFU mode"
-            : "restart the \(name) out of DFU mode"
+        let reason = command == "dfu" ? "restart the \(name) in DFU mode" : "restart the \(name) out of DFU mode"
         phase = .working
         message = progress
         Task {
@@ -405,7 +440,7 @@ final class Model: ObservableObject {
                 self.message = auth.message
                 return
             }
-            let r = await Task.detached { PrivilegedDaemon.send(command) }.value
+            let r = await Task.detached { PrivilegedDaemon.send(command, port: port) }.value
             self.finish(r)
         }
     }
@@ -444,17 +479,17 @@ struct ContentView: View {
     private var kind: DeviceKind { model.kind }
 
     var body: some View {
-        VStack(spacing: 18) {
-            statusArea
+        VStack(spacing: 16) {
+            deviceList
 
-            if model.inDFU { dfuPanel } else { dfuButton }
+            if model.selectedInDFU { dfuPanel } else { dfuButton }
 
             Text(detailText)
                 .font(.callout)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(model.phase == .failure ? .red : .secondary)
                 .frame(maxWidth: .infinity, minHeight: 36, alignment: .top)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 4)
 
             if model.phase == .needsApproval {
                 Button("Open Login Items Settings", action: PrivilegedDaemon.openLoginItems)
@@ -477,18 +512,20 @@ struct ContentView: View {
                 .font(.callout)
             }
         }
-        .padding(.top, 22)
+        .padding(.horizontal, 16)
+        .padding(.top, 20)
         .padding(.bottom, 18)
     }
 
-    // What's connected: one row per device on a USB-C port, unsupported ones flagged.
-    @ViewBuilder private var statusArea: some View {
-        if model.inDFU || model.devices.isEmpty {
+    // MARK: Devices
+
+    @ViewBuilder private var deviceList: some View {
+        if model.devices.isEmpty {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(statusColor)
+                    .fill(Color.secondary.opacity(0.5))
                     .frame(width: 9, height: 9)
-                Text(statusLine)
+                Text("No device connected")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -500,25 +537,66 @@ struct ContentView: View {
     }
 
     private func deviceRow(_ d: ConnectedDevice) -> some View {
-        let several = model.devices.filter(\.supported).count > 1
-        return HStack(spacing: 6) {
-            Circle()
-                .fill(d.supported ? Color.green : Color.orange)
-                .frame(width: 9, height: 9)
-            Text(d.name)
+        let choosable = d.supported && model.selectable.count > 1
+        let isSelected = d.supported && d.id == model.selectedID
+        let highlight = isSelected && choosable
+        return HStack(spacing: 8) {
+            Image(systemName: rowIcon(d, isSelected: isSelected, choosable: choosable))
+                .foregroundStyle(rowIconColor(d, isSelected: isSelected, choosable: choosable))
+                .frame(width: 16)
+            Text(model.displayName(d))
                 .font(.callout.weight(.medium))
-            Text("on \(d.port)")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if d.linked {
+                Text(d.portLabel)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
             if !d.supported {
                 tag("Not supported", .orange)
-            } else if d.isTarget && several {
+            } else if d.inDFU && !d.linked {
+                tag("Which one?", .orange)
+            } else if d.inDFU || (isSelected && model.previewDFU) {
+                tag("In DFU mode", .green)
+            } else if highlight {
                 tag("DFU target", .accentColor)
             }
         }
-        .help(d.supported ? (d.isTarget ? "The DFU button restarts this device in DFU mode."
-                                        : "Supported. Disconnect the other device to use this one.")
-                          : "Not supported: \(d.reason).")
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(highlight ? Color.accentColor.opacity(0.12) : .clear))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(highlight ? Color.accentColor : Color.secondary.opacity(0.25),
+                              lineWidth: highlight ? 1.5 : 0.5)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onTapGesture { if choosable { model.select(d) } }
+        .accessibilityAddTraits(choosable ? .isButton : [])
+        .help(rowHelp(d, choosable: choosable))
+    }
+
+    private func rowIcon(_ d: ConnectedDevice, isSelected: Bool, choosable: Bool) -> String {
+        if !d.supported { return "circle.slash" }
+        if d.inDFU && !d.linked { return "questionmark.circle" }
+        if d.inDFU { return "checkmark.circle.fill" }
+        if !choosable { return "circle.fill" }
+        return isSelected ? "largecircle.fill.circle" : "circle"
+    }
+
+    private func rowIconColor(_ d: ConnectedDevice, isSelected: Bool, choosable: Bool) -> Color {
+        if !d.supported || (d.inDFU && !d.linked) { return .orange }
+        if d.inDFU || !choosable { return .green }
+        return isSelected ? .accentColor : .secondary
+    }
+
+    private func rowHelp(_ d: ConnectedDevice, choosable: Bool) -> String {
+        if !d.supported { return "Not supported: \(d.reason)." }
+        if d.inDFU && !d.linked { return "A device is in DFU mode, but DFU Button can't tell which port it's on." }
+        if d.inDFU { return "In DFU mode" + (d.chip.isEmpty ? "." : " (chip \(d.chip)).") }
+        return choosable ? "Click to choose this device." : "The DFU button restarts this device in DFU mode."
     }
 
     private func tag(_ text: String, _ color: Color) -> some View {
@@ -528,15 +606,19 @@ struct ContentView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.15)))
+            .fixedSize()
     }
 
-    // Normal state: the one big button.
+    // MARK: Actions
+
+    // Normal state: the one big button, for the selected device.
     private var dfuButton: some View {
-        Button(action: model.enterDFU) {
+        let ready = (model.selected?.linked ?? false) && !(model.selected?.inDFU ?? false)
+        return Button(action: model.enterDFU) {
             ZStack {
                 Circle()
-                    .fill(buttonColor.gradient)
-                    .shadow(color: buttonColor.opacity(0.45), radius: 14, y: 6)
+                    .fill(buttonColor(ready).gradient)
+                    .shadow(color: buttonColor(ready).opacity(0.45), radius: 14, y: 6)
                 if model.phase == .working {
                     ProgressView().controlSize(.large).tint(.white)
                 } else {
@@ -552,12 +634,12 @@ struct ContentView: View {
             .frame(width: 180, height: 180)
         }
         .buttonStyle(.plain)
-        .disabled(model.phase == .working || model.port == nil)
+        .disabled(model.phase == .working || !ready)
         .keyboardShortcut(.defaultAction)
-        .help("Reboot the connected \(kind.name) into DFU mode")
+        .help("Restart the \(model.shortName(model.selected)) in DFU mode")
     }
 
-    // A device is already in DFU mode: offer the ways out / onward.
+    // The selected device is in DFU mode: offer the ways out and onward.
     private var dfuPanel: some View {
         VStack(spacing: 14) {
             ZStack {
@@ -587,10 +669,11 @@ struct ContentView: View {
                 .keyboardShortcut(.defaultAction)
 
                 Button(action: model.exitDFU) {
-                    Label("Exit DFU and Restart", systemImage: "arrow.uturn.backward.circle")
+                    Label(exitTitle, systemImage: "arrow.uturn.backward.circle")
                         .frame(maxWidth: .infinity)
                 }
-                .help("Reboot the device normally")
+                .disabled(!model.canExitDFU)
+                .help(model.canExitDFU ? "Restart it normally" : "Unplug the other devices first")
             }
             .controlSize(.large)
             .disabled(model.phase == .working)
@@ -598,43 +681,42 @@ struct ContentView: View {
         }
     }
 
+    private var exitTitle: String {
+        let n = model.shortName(model.selected)
+        return model.canExitDFU && n != "device" ? "Exit DFU and Restart the \(n)" : "Exit DFU and Restart"
+    }
+
+    // MARK: Text
+
     private var hasStudioDisplay: Bool {
         model.devices.contains { $0.name.localizedCaseInsensitiveContains("Studio Display") }
     }
 
-    private var statusColor: Color {
-        if model.inDFU { return .green }
-        return model.port == nil ? Color.secondary.opacity(0.5) : .green
-    }
-
-    private var statusLine: String {
-        let name = model.kindKnown ? kind.name : "Device"
-        if model.inDFU {
-            return "\(name) in DFU mode" + (model.chipID.map { " (chip \($0))" } ?? "")
-        }
-        guard let port = model.port else { return "No device connected" }
-        return "\(model.kindKnown ? kind.name : "Apple device") connected on \(port)"
-    }
-
-    private var buttonColor: Color {
+    private func buttonColor(_ ready: Bool) -> Color {
         switch model.phase {
         case .success: .green
         case .failure: .red
-        default: model.port == nil ? .gray : .accentColor
+        default: ready ? .accentColor : .gray
         }
     }
 
     private var detailText: String {
         if model.phase != .idle { return model.message }
-        if model.inDFU { return "Restore or revive it in Apple Configurator, or exit DFU to restart it normally." }
-        if model.port != nil {
-            let name = model.targetName ?? (model.kindKnown ? kind.name : "device")
-            return "Press the button to restart the \(name) in DFU mode."
+        if model.selectedInDFU {
+            if !model.canExitDFU {
+                return "Unplug the devices you're not working on, so DFU Button knows which one to restart."
+            }
+            return "Restore or revive it in Apple Configurator, or exit DFU to restart it normally."
+        }
+        if let s = model.selected, s.linked {
+            let more = model.selectable.count > 1 ? " Click another device to choose it instead." : ""
+            return "Press the button to restart the \(model.shortName(s)) in DFU mode." + more
         }
         if let u = model.devices.first(where: { !$0.supported }) {
+            let name = model.displayName(u)
             let why = u.reason.contains("accessor")
-                ? "The \(u.name) is an accessory, and accessories can't be put into DFU mode."
-                : "The \(u.name) isn't an Apple Silicon Mac or iPad, so it can't be put into DFU mode."
+                ? "The \(name) is an accessory, and accessories can't be put into DFU mode."
+                : "The \(name) isn't an Apple Silicon Mac or iPad, so it can't be put into DFU mode."
             let display = hasStudioDisplay ? " To fix a Studio Display's own firmware, see Apple's instructions below." : ""
             return why + " Connect a Mac by its DFU port, or a USB‑C iPad." + display
         }
