@@ -616,15 +616,20 @@ enum Configurator {
         if let ipsw { arguments += ["--ipsw", ipsw.path] }
         log.note("Command: cfgutil " + arguments.joined(separator: " "))
 
+        // cfgutil holds back its JSON output when it goes to a pipe and sends it in large
+        // blocks, so progress would only arrive at the end. /usr/bin/script runs it on a
+        // pseudo-terminal instead, which makes it send each line as it happens. script
+        // passes cfgutil's exit status through.
         let p = Process()
-        p.executableURL = tool
-        p.arguments = arguments
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        p.arguments = ["-q", "/dev/null", tool.path] + arguments
+        p.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
         let reader = ProgressReader()
         pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
+            let data = ProgressReader.clean(handle.availableData)
             log.write(data)
             for u in reader.feed(data) { onUpdate(u.message, u.fraction) }
         }
@@ -636,7 +641,7 @@ enum Configurator {
         }
         p.waitUntilExit()
         pipe.fileHandleForReading.readabilityHandler = nil
-        let rest = pipe.fileHandleForReading.readDataToEndOfFile()
+        let rest = ProgressReader.clean(pipe.fileHandleForReading.readDataToEndOfFile())
         log.write(rest)
         for u in reader.feed(rest) + reader.finish() { onUpdate(u.message, u.fraction) }
         log.note("cfgutil exited with status \(p.terminationStatus)")
@@ -660,6 +665,23 @@ final class ProgressReader: @unchecked Sendable {
     private let lock = NSLock()
     private(set) var lastMessage: String?
     private(set) var lastError: String?
+
+    /// Removes what the pseudo-terminal adds: script's "^D" plus two backspaces when its
+    /// input closes, and carriage returns.
+    static func clean(_ data: Data) -> Data {
+        var bytes = [UInt8](data)
+        let marker: [UInt8] = [0x5E, 0x44, 0x08, 0x08]   // "^D" BS BS
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if i + 4 <= bytes.count, Array(bytes[i..<i + 4]) == marker { i += 4; continue }
+            if bytes[i] != 0x0D && bytes[i] != 0x08 { out.append(bytes[i]) }
+            i += 1
+        }
+        bytes = out
+        return Data(bytes)
+    }
 
     func feed(_ data: Data) -> [Update] {
         lock.lock()
@@ -697,11 +719,14 @@ final class ProgressReader: @unchecked Sendable {
     private func plainLines(_ text: String) -> [Update] {
         text.split(whereSeparator: \.isNewline).compactMap { raw in
             var line = raw.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { return nil }
-            if line.hasPrefix("cfgutil: error: ") {
-                line = String(line.dropFirst("cfgutil: error: ".count))
-                lastError = line
+            guard !line.isEmpty, line != "^D" else { return nil }
+            var isError = false
+            for prefix in ["cfgutil: error: ", "cfgutil: ", "restore: "] where line.hasPrefix(prefix) {
+                if prefix == "cfgutil: error: " { isError = true }
+                line = String(line.dropFirst(prefix.count))
             }
+            line = line.prefix(1).uppercased() + line.dropFirst()   // "target OS is …" → "Target OS is …"
+            if isError { lastError = line }
             lastMessage = line
             return Update(message: line, fraction: nil)
         }
@@ -735,7 +760,7 @@ final class ProgressReader: @unchecked Sendable {
         var fraction: Double?
         if let n = find("Progress", in: object) as? NSNumber {
             let v = n.doubleValue
-            fraction = v > 1 ? v / 100 : v
+            if v >= 0 { fraction = min(v > 1 ? v / 100 : v, 1) }   // -1 means "no figure"
         }
         if let message {
             lastMessage = message
