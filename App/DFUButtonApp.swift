@@ -331,6 +331,16 @@ final class Model: ObservableObject {
         let name: String
         var status: String
         var fraction: Double? = nil   // 0…1 when Apple Configurator reports progress
+        var fractionAt: Date? = nil   // when that figure last changed
+        let started = Date()
+
+        /// Apple Configurator reports progress early on, then goes quiet for most of the
+        /// install (it stops at 50% and ends with -1). After 15 s without a new figure,
+        /// show elapsed time instead of a percentage that isn't moving.
+        func showsPercentage(at now: Date) -> Bool {
+            guard fraction != nil, let at = fractionAt else { return false }
+            return now.timeIntervalSince(at) < 15
+        }
         var done = false
         var ok = false
         var log: URL? = nil
@@ -434,7 +444,10 @@ final class Model: ObservableObject {
                 Configurator.restore(ecid: r.ecid, ipsw: r.ipsw, log: log) { message, fraction in
                     Task { @MainActor in
                         if let message { self.restoreJob?.status = message }
-                        if let fraction { self.restoreJob?.fraction = fraction }
+                        if let fraction, fraction != self.restoreJob?.fraction {
+                            self.restoreJob?.fraction = fraction
+                            self.restoreJob?.fractionAt = Date()
+                        }
                     }
                 }
             }.value
@@ -1131,12 +1144,25 @@ struct ContentView: View {
             Text(job.done ? (job.ok ? "The \(job.name) is restored" : "The restore didn't finish")
                           : "Erasing and restoring the \(job.name)…")
                 .font(.headline)
-            if !job.done, let f = job.fraction {
-                ProgressView(value: f)
-                    .frame(width: 240)
-                Text("\(Int((f * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+            if !job.done {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    VStack(spacing: 6) {
+                        if job.showsPercentage(at: context.date), let f = job.fraction {
+                            ProgressView(value: f)
+                                .frame(width: 240)
+                            Text("\(Int((f * 100).rounded()))% · \(elapsed(since: job.started, now: context.date)) elapsed")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .frame(width: 240)
+                            Text("\(elapsed(since: job.started, now: context.date)) elapsed")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             Text(job.status)
                 .font(.callout)
@@ -1161,6 +1187,13 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
             }
         }
+    }
+
+    /// "7:32" or "1:02:05".
+    private func elapsed(since start: Date, now: Date) -> String {
+        let t = max(0, Int(now.timeIntervalSince(start)))
+        return t >= 3600 ? String(format: "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60)
+                         : String(format: "%d:%02d", t / 60, t % 60)
     }
 
     private var exitTitle: String {
@@ -1307,7 +1340,7 @@ struct RestoreConfirmation: View {
 
             if let left = form.remaining {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Erasing the \(request.name) in \(left)…")
+                    Text("Erasing the \(request.name) in \(left)… Click Stop to change your mind.")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.red)
                         .monospacedDigit()
@@ -1316,18 +1349,18 @@ struct RestoreConfirmation: View {
                 }
             }
 
+            // One choice at a time: Cancel / Erase and Restore, then only Stop while
+            // counting down (Return and Escape both stop it).
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) {
-                    form.stopCountdown()
-                    cancel()
-                }
-                .keyboardShortcut(.cancelAction)
                 if let left = form.remaining {
                     Button("Stop (\(left))") { form.stopCountdown() }
-                        .keyboardShortcut(.defaultAction)
+                        .keyboardShortcut(.defaultAction)   // Return; Escape is handled below
                         .monospacedDigit()
+                        .controlSize(.large)
                 } else {
+                    Button("Cancel", role: .cancel, action: cancel)
+                        .keyboardShortcut(.cancelAction)
                     Button("Erase and Restore", role: .destructive) {
                         let file = form.useFile ? form.file : nil
                         form.startCountdown { confirm(file) }
@@ -1338,6 +1371,7 @@ struct RestoreConfirmation: View {
         }
         .padding(20)
         .frame(width: 420)
+        .onExitCommand(perform: form.counting ? { form.stopCountdown() } : nil)   // Escape stops the countdown
         .onDisappear { form.stopCountdown() }
     }
 
