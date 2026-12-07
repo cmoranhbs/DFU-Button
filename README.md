@@ -11,7 +11,9 @@ One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU m
 
 ## Install
 
-Download the notarized DMG for the latest version, **1.3.1**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
+Download the notarized DMG for the latest version, **1.4**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
+
+On first launch, a **setup checklist** shows anything that still needs your attention, such as approving the helper or installing Apple Configurator, with a button to fix each one. Reopen it any time from **Help → Setup Checklist**.
 
 You need an Apple Silicon Mac running macOS 14 or later. The target can be an Apple Silicon Mac, connected by its [DFU port](https://support.apple.com/en-us/120694), or a USB-C iPad.
 
@@ -20,17 +22,20 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
 1. Connect the target with a USB-C cable. The app lists every connected device by name, and marks anything that isn't a Mac or iPad, such as a display or dock, as **Not supported**. With several Macs or iPads connected, click the one you want.
 2. Press **DFU** and confirm with Touch ID.
    - The first time only, macOS asks you to allow DFU Button in **System Settings → General → Login Items & Extensions**.
-3. Once the device is in DFU mode, the DFU panel (right) offers **Open Apple Configurator** or **Exit DFU and Restart**. Only that device is restarted.
+3. Once the device is in DFU mode, the DFU panel (right) offers:
+   - **Open Apple Configurator**
+   - **Exit DFU and Restart**. Only that device is restarted.
+   - **Erase and Restore…**. This needs Apple Configurator. It wipes the device and installs either the latest OS from Apple or an IPSW file you choose, after a 10-second countdown you can stop and a Touch ID check. Progress shows in the window, and **Help → Show Restore Log** opens the full output.
 
 ## Uninstall
 
 First choose **DFU Button → Remove Privileged Helper…** from the menu bar. Then paste this into Terminal:
 
 ```bash
-osascript -e 'quit app "DFU Button"' 2>/dev/null; sudo launchctl bootout system/io.github.cmoranhbs.DFUButton.daemon 2>/dev/null; sudo rm -rf "/Applications/DFU Button.app"; defaults delete io.github.cmoranhbs.DFUButton 2>/dev/null; echo "DFU Button removed."
+osascript -e 'quit app "DFU Button"' 2>/dev/null; sudo launchctl bootout system/io.github.cmoranhbs.DFUButton.daemon 2>/dev/null; sudo rm -rf "/Applications/DFU Button.app"; defaults delete io.github.cmoranhbs.DFUButton 2>/dev/null; rm -rf ~/Library/Logs/"DFU Button"; echo "DFU Button removed."
 ```
 
-The command quits the app, unloads the helper, permanently deletes the app and removes its preferences. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
+The command quits the app, unloads the helper, permanently deletes the app, and removes its preferences and restore logs. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
 
 ## How it works
 
