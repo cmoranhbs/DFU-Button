@@ -4,6 +4,7 @@ import IOKit
 import LocalAuthentication
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 import XPC
 
 @main
@@ -22,6 +23,12 @@ struct DFUButtonApp: App {
                 if PrivilegedDaemon.available {
                     Button("Remove Privileged Helper…") { PrivilegedDaemon.uninstallWithConfirmation() }
                 }
+            }
+            CommandGroup(replacing: .help) {
+                Button("DFU Button Help") { NSWorkspace.shared.open(wikiURL) }
+                Divider()
+                Button("Show Restore Log") { RestoreLog.showLatest() }
+                Button("Open Logs Folder") { RestoreLog.openFolder() }
             }
         }
     }
@@ -311,6 +318,7 @@ final class Model: ObservableObject {
         let chip: String
         let ecid: String     // as Apple Configurator lists it, e.g. "0x1A2B3C4D5E6F"
         let model: String    // e.g. "iPad8,11"
+        var ipsw: URL? = nil // a local IPSW file to install instead of downloading the latest
         var system: String {
             model.hasPrefix("iPad") ? "iPadOS" : model.hasPrefix("Mac") ? "macOS"
                 : model.hasPrefix("iPhone") ? "iOS" : "system software"
@@ -319,8 +327,10 @@ final class Model: ObservableObject {
     struct RestoreJob {
         let name: String
         var status: String
+        var fraction: Double? = nil   // 0…1 when Apple Configurator reports progress
         var done = false
         var ok = false
+        var log: URL? = nil
     }
     @Published var restoreRequest: RestoreRequest?
     @Published private(set) var restoreJob: RestoreJob?
@@ -409,10 +419,20 @@ final class Model: ObservableObject {
                 self.message = auth.message
                 return
             }
-            self.restoreJob = RestoreJob(name: r.name, status: "Starting Apple Configurator…")
+            let log = RestoreLog(header: """
+                DFU Button restore log
+                Started:  \(Date().formatted(date: .abbreviated, time: .standard))
+                Device:   \(r.model.isEmpty ? r.name : r.model) on \(r.port)\(r.chip.isEmpty ? "" : ", chip \(r.chip)")
+                ECID:     \(r.ecid)
+                Software: \(r.ipsw.map { "IPSW file \($0.path)" } ?? "latest \(r.system), downloaded by Apple Configurator")
+                """)
+            self.restoreJob = RestoreJob(name: r.name, status: "Starting Apple Configurator…", log: log.url)
             let result = await Task.detached {
-                Configurator.restore(ecid: r.ecid) { line in
-                    Task { @MainActor in self.restoreJob?.status = line }
+                Configurator.restore(ecid: r.ecid, ipsw: r.ipsw, log: log) { message, fraction in
+                    Task { @MainActor in
+                        if let message { self.restoreJob?.status = message }
+                        if let fraction { self.restoreJob?.fraction = fraction }
+                    }
                 }
             }.value
             self.restoreJob?.done = true
@@ -586,56 +606,219 @@ enum Configurator {
         return x == y
     }
 
-    /// Runs `cfgutil --ecid <ecid> --progress restore`, which erases the device and
-    /// installs the latest software, reporting each line of output. Blocking.
-    static func restore(ecid: String, onLine: @escaping @Sendable (String) -> Void) -> (ok: Bool, message: String) {
+    /// Runs `cfgutil --ecid <ecid> --format JSON --progress restore [--ipsw <file>]`, which
+    /// erases the device and installs the latest software (or the given IPSW). Everything it
+    /// prints goes to `log`; status updates go to `onUpdate`. Blocking.
+    static func restore(ecid: String, ipsw: URL?, log: RestoreLog,
+                        onUpdate: @escaping @Sendable (String?, Double?) -> Void) -> (ok: Bool, message: String) {
         guard let tool = cfgutilURL else { return (false, "Apple Configurator isn't installed.") }
+        var arguments = ["--ecid", ecid, "--format", "JSON", "--progress", "restore"]
+        if let ipsw { arguments += ["--ipsw", ipsw.path] }
+        log.note("Command: cfgutil " + arguments.joined(separator: " "))
+
         let p = Process()
         p.executableURL = tool
-        p.arguments = ["--ecid", ecid, "--progress", "restore"]
+        p.arguments = arguments
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        let lines = LineBuffer()
+        let reader = ProgressReader()
         pipe.fileHandleForReading.readabilityHandler = { handle in
-            for line in lines.append(handle.availableData) { onLine(line) }
+            let data = handle.availableData
+            log.write(data)
+            for u in reader.feed(data) { onUpdate(u.message, u.fraction) }
         }
         do { try p.run() } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
+            log.note("Couldn't start: \(error.localizedDescription)")
+            log.close()
             return (false, "Couldn't start Apple Configurator: \(error.localizedDescription)")
         }
         p.waitUntilExit()
         pipe.fileHandleForReading.readabilityHandler = nil
-        for line in lines.append(pipe.fileHandleForReading.readDataToEndOfFile(), flush: true) { onLine(line) }
-        if p.terminationStatus == 0 { return (true, "Restore finished. The device starts up like a new one.") }
-        let last = lines.last ?? "Apple Configurator stopped with error \(p.terminationStatus)."
-        return (false, "Restore failed: \(last)")
+        let rest = pipe.fileHandleForReading.readDataToEndOfFile()
+        log.write(rest)
+        for u in reader.feed(rest) + reader.finish() { onUpdate(u.message, u.fraction) }
+        log.note("cfgutil exited with status \(p.terminationStatus)")
+        log.close()
+
+        if p.terminationStatus == 0 && reader.lastError == nil {
+            return (true, "Restore finished. The device starts up like a new one.")
+        }
+        let why = reader.lastError ?? reader.lastMessage ?? "Apple Configurator stopped with error \(p.terminationStatus)."
+        return (false, "Restore failed: \(why)")
     }
 }
 
-/// Splits streamed output into lines (thread-safe; called from a pipe's handler).
-final class LineBuffer: @unchecked Sendable {
-    private var pending = Data()
-    private(set) var last: String?
-    private let lock = NSLock()
+/// Reads cfgutil's streamed output. With `--format JSON` it prints JSON objects, one per
+/// event (keys such as Type, Message, Progress and Step); anything else (e.g. "cfgutil:
+/// error: …" lines) is plain text. Thread-safe: it's fed from a pipe's handler.
+final class ProgressReader: @unchecked Sendable {
+    struct Update { var message: String?; var fraction: Double? }
 
-    func append(_ data: Data, flush: Bool = false) -> [String] {
+    private var buffer = ""
+    private let lock = NSLock()
+    private(set) var lastMessage: String?
+    private(set) var lastError: String?
+
+    func feed(_ data: Data) -> [Update] {
         lock.lock()
         defer { lock.unlock() }
-        pending.append(data)
-        var out: [String] = []
-        while let nl = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-            let line = String(decoding: pending[pending.startIndex..<nl], as: UTF8.self)
-                .trimmingCharacters(in: .whitespaces)
-            pending.removeSubrange(pending.startIndex...nl)
-            if !line.isEmpty { out.append(line); last = line }
+        buffer += String(decoding: data, as: UTF8.self)
+        var updates: [Update] = []
+        while !buffer.isEmpty {
+            guard let open = buffer.firstIndex(of: "{") else {
+                // No JSON pending: hand over complete plain lines, keep a partial one.
+                guard let nl = buffer.lastIndex(where: { $0.isNewline }) else { break }
+                updates += plainLines(String(buffer[..<nl]))
+                buffer = String(buffer[buffer.index(after: nl)...])
+                break
+            }
+            updates += plainLines(String(buffer[..<open]))
+            guard let close = matchingBrace(from: open) else {
+                buffer = String(buffer[open...])   // incomplete object: wait for more
+                break
+            }
+            let object = String(buffer[open...close])
+            buffer = String(buffer[buffer.index(after: close)...])
+            if let u = update(fromJSON: object) { updates.append(u) }
         }
-        if flush, !pending.isEmpty {
-            let line = String(decoding: pending, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            pending.removeAll()
-            if !line.isEmpty { out.append(line); last = line }
+        return updates
+    }
+
+    func finish() -> [Update] {
+        lock.lock()
+        defer { lock.unlock() }
+        let rest = buffer
+        buffer = ""
+        return plainLines(rest)
+    }
+
+    private func plainLines(_ text: String) -> [Update] {
+        text.split(whereSeparator: \.isNewline).compactMap { raw in
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { return nil }
+            if line.hasPrefix("cfgutil: error: ") {
+                line = String(line.dropFirst("cfgutil: error: ".count))
+                lastError = line
+            }
+            lastMessage = line
+            return Update(message: line, fraction: nil)
         }
-        return out
+    }
+
+    /// The index of the "}" that closes the "{" at `open`, skipping braces inside strings.
+    private func matchingBrace(from open: String.Index) -> String.Index? {
+        var depth = 0, inString = false, escaped = false
+        var i = open
+        while i < buffer.endIndex {
+            let c = buffer[i]
+            if inString {
+                if escaped { escaped = false } else if c == "\\" { escaped = true } else if c == "\"" { inString = false }
+            } else if c == "\"" {
+                inString = true
+            } else if c == "{" {
+                depth += 1
+            } else if c == "}" {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+            i = buffer.index(after: i)
+        }
+        return nil
+    }
+
+    private func update(fromJSON text: String) -> Update? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return nil }
+        let type = (find("Type", in: object) as? String) ?? ""
+        let message = (find("Message", in: object) as? String) ?? (find("Step", in: object) as? String)
+        var fraction: Double?
+        if let n = find("Progress", in: object) as? NSNumber {
+            let v = n.doubleValue
+            fraction = v > 1 ? v / 100 : v
+        }
+        if let message {
+            lastMessage = message
+            if type.localizedCaseInsensitiveContains("error") { lastError = message }
+        }
+        return message == nil && fraction == nil ? nil : Update(message: message, fraction: fraction)
+    }
+
+    /// The first value for `key` anywhere in a JSON object.
+    private func find(_ key: String, in object: Any) -> Any? {
+        if let d = object as? [String: Any] {
+            if let v = d[key] { return v }
+            for v in d.values { if let found = find(key, in: v) { return found } }
+        } else if let a = object as? [Any] {
+            for v in a { if let found = find(key, in: v) { return found } }
+        }
+        return nil
+    }
+}
+
+/// Restore logs: everything Apple Configurator prints during a restore, one file per
+/// restore, in ~/Library/Logs/DFU Button. Help → Show Restore Log opens the latest.
+final class RestoreLog: @unchecked Sendable {
+    static var folder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DFU Button", isDirectory: true)
+    }
+
+    let url: URL
+    private let handle: FileHandle?
+    private let lock = NSLock()
+
+    init(header: String) {
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        url = Self.folder.appendingPathComponent("Restore \(stamp.string(from: Date())).log")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        handle = try? FileHandle(forWritingTo: url)
+        write(Data((header + "\n\n").utf8))
+    }
+
+    func write(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.write(contentsOf: data)
+    }
+
+    func note(_ text: String) {
+        write(Data("\n[\(Date().formatted(date: .omitted, time: .standard))] \(text)\n".utf8))
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.close()
+    }
+
+    static var latest: URL? {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return files.filter { $0.pathExtension == "log" }.max {
+            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return a < b
+        }
+    }
+
+    @MainActor static func showLatest() {
+        if let url = latest {
+            NSWorkspace.shared.open(url)   // opens in Console
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "No restore logs yet"
+            alert.informativeText = "A log is written each time you use Erase and Restore."
+            alert.runModal()
+        }
+    }
+
+    @MainActor static func openFolder() {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(folder)
     }
 }
 
@@ -653,6 +836,9 @@ extension Configurator {
 // MARK: - UI
 
 private let dfuPortArticle = URL(string: "https://support.apple.com/en-us/120694")!
+private let wikiURL = URL(string: "https://github.com/cmoranhbs/DFU-Button/wiki")!
+private let mistURL = URL(string: "https://github.com/ninxsoft/Mist")!
+private let ipswMeURL = URL(string: "https://ipsw.me")!
 /// Apple's own short link for Studio Display firmware recovery (the one the display shows
 /// in recovery mode); it opens "If an error occurred while updating your Apple Studio Display".
 private let studioDisplayArticle = URL(string: "https://support.apple.com/display/restore")!
@@ -709,7 +895,11 @@ struct ContentView: View {
         .sheet(item: $model.restoreRequest) { request in
             RestoreConfirmation(request: request,
                                 cancel: { model.restoreRequest = nil },
-                                confirm: { model.startRestore(request) })
+                                confirm: { ipsw in
+                                    var r = request
+                                    r.ipsw = ipsw
+                                    model.startRestore(r)
+                                })
         }
     }
 
@@ -906,17 +1096,30 @@ struct ContentView: View {
             Text(job.done ? (job.ok ? "The \(job.name) is restored" : "The restore didn't finish")
                           : "Erasing and restoring the \(job.name)…")
                 .font(.headline)
+            if !job.done, let f = job.fraction {
+                ProgressView(value: f)
+                    .frame(width: 240)
+                Text("\(Int((f * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             Text(job.status)
                 .font(.callout)
                 .foregroundStyle(job.done && !job.ok ? .red : .secondary)
                 .multilineTextAlignment(.center)
                 .lineLimit(4)
                 .frame(maxWidth: .infinity)
-            if job.done {
-                Button("Done", action: model.dismissRestore)
-                    .controlSize(.large)
-                    .keyboardShortcut(.defaultAction)
-            } else {
+            HStack(spacing: 10) {
+                if let log = job.log {
+                    Button("Show Log") { NSWorkspace.shared.open(log) }
+                }
+                if job.done {
+                    Button("Done", action: model.dismissRestore)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .controlSize(.large)
+            if !job.done {
                 Text("Keep the cable connected. This can take a while, especially if the software needs to download first.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -968,15 +1171,24 @@ struct ContentView: View {
     }
 }
 
-/// Confirmation for Erase and Restore: says exactly what will happen, and needs "ERASE" typed.
+/// Confirmation for Erase and Restore: says exactly what will happen, lets you pick the
+/// software (latest from Apple, or a local IPSW file), and needs "ERASE" typed.
 struct RestoreConfirmation: View {
     let request: Model.RestoreRequest
     let cancel: () -> Void
-    let confirm: () -> Void
-    /// What's been typed. (An ObservableObject rather than @State: @State is a macro, and
+    let confirm: (URL?) -> Void
+
+    /// The sheet's state. (An ObservableObject rather than @State: @State is a macro, and
     /// the Command Line Tools ship without SwiftUI's macro plugin.)
-    final class Typed: ObservableObject { @Published var text = "" }
-    @StateObject private var typed = Typed()
+    final class Form: ObservableObject {
+        @Published var typed = ""
+        @Published var useFile = false
+        @Published var file: URL?
+    }
+    @StateObject private var form = Form()
+
+    private var ready: Bool { form.typed == "ERASE" && (!form.useFile || form.file != nil) }
+    private var isMac: Bool { request.system == "macOS" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -984,7 +1196,7 @@ struct RestoreConfirmation: View {
                 .font(.headline)
                 .foregroundStyle(.red)
 
-            Text("Everything on it will be erased, and Apple Configurator will install the latest \(request.system). This can't be undone.")
+            Text("Everything on it will be erased, and Apple Configurator will install \(form.useFile ? "the software in the IPSW file" : "the latest \(request.system)"). This can't be undone.")
                 .fixedSize(horizontal: false, vertical: true)
 
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
@@ -996,27 +1208,80 @@ struct RestoreConfirmation: View {
             }
             .font(.callout)
 
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Software").font(.callout.weight(.semibold))
+                Picker("Software", selection: $form.useFile) {
+                    Text("Latest \(request.system) from Apple (Apple Configurator downloads it)").tag(false)
+                    Text("An IPSW file on this Mac").tag(true)
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+
+                if form.useFile {
+                    HStack {
+                        Button("Choose IPSW…", action: chooseFile)
+                        Text(form.file?.lastPathComponent ?? "No file chosen")
+                            .foregroundStyle(form.file == nil ? .secondary : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    tip
+                }
+            }
+            .font(.callout)
+
             VStack(alignment: .leading, spacing: 6) {
                 Label("Activation Lock stays on. To set it up again you'll need its Apple Account, or your MDM's bypass code. Devices in Apple Business Manager re-enroll in your MDM.", systemImage: "lock")
-                Label("If the software isn't downloaded yet, Apple Configurator downloads it first (several GB).", systemImage: "arrow.down.circle")
-                Label("Keep the cable connected until it finishes.", systemImage: "cable.connector")
+                if !form.useFile {
+                    Label("If the software isn't downloaded yet, Apple Configurator downloads it first (several GB). On a slow connection, use an IPSW file instead.", systemImage: "arrow.down.circle")
+                }
+                Label("Keep the cable connected until it finishes. Quit Apple Configurator first if it's open.", systemImage: "cable.connector")
             }
             .font(.callout)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
-            TextField("Type ERASE to confirm", text: $typed.text)
+            TextField("Type ERASE to confirm", text: $form.typed)
                 .textFieldStyle(.roundedBorder)
 
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel, action: cancel)
                     .keyboardShortcut(.cancelAction)
-                Button("Erase and Restore", role: .destructive, action: confirm)
-                    .disabled(typed.text != "ERASE")
+                Button("Erase and Restore", role: .destructive) { confirm(form.useFile ? form.file : nil) }
+                    .disabled(!ready)
             }
         }
         .padding(20)
-        .frame(width: 400)
+        .frame(width: 420)
+    }
+
+    /// Where to get an IPSW: Mist for macOS; Apple's own files for iPadOS (Mist is macOS-only).
+    @ViewBuilder private var tip: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if isMac {
+                Text("Tip: download macOS IPSW files with Mist.")
+                    .foregroundStyle(.secondary)
+                Link("Get Mist (free, open source)", destination: mistURL)
+            } else {
+                Text("Tip: Mist downloads macOS IPSW files only. For this \(request.name), download Apple's IPSW for \(request.model.isEmpty ? "its model" : request.model); ipsw.me lists Apple's download links.")
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Link("ipsw.me", destination: ipswMeURL)
+                    Link("Mist (for Macs)", destination: mistURL)
+                }
+            }
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an IPSW file"
+        panel.allowedContentTypes = [UTType(filenameExtension: "ipsw") ?? .data]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url { form.file = url }
     }
 }
