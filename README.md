@@ -11,7 +11,7 @@ One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU m
 
 ## Install
 
-Download the notarized DMG for the latest version, **1.4**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
+Download the notarized DMG for the latest version, **1.4.1**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
 
 On first launch, a **setup checklist** shows anything that still needs your attention, such as approving the helper or installing Apple Configurator, with a button to fix each one. Reopen it any time from **Help → Setup Checklist**.
 
