@@ -1207,7 +1207,8 @@ struct ContentView: View {
 }
 
 /// Confirmation for Erase and Restore: says exactly what will happen, lets you pick the
-/// software (latest from Apple, or a local IPSW file), and needs "ERASE" typed.
+/// software (latest from Apple, or a local IPSW file), then counts down 10 seconds,
+/// which you can stop, before Touch ID.
 struct RestoreConfirmation: View {
     let request: Model.RestoreRequest
     let cancel: () -> Void
@@ -1215,14 +1216,40 @@ struct RestoreConfirmation: View {
 
     /// The sheet's state. (An ObservableObject rather than @State: @State is a macro, and
     /// the Command Line Tools ship without SwiftUI's macro plugin.)
-    final class Form: ObservableObject {
-        @Published var typed = ""
+    @MainActor final class Form: ObservableObject {
+        static let seconds = 10
         @Published var useFile = false
         @Published var file: URL?
+        @Published private(set) var remaining: Int?   // seconds left while counting down
+        private var timer: Timer?
+
+        var counting: Bool { remaining != nil }
+
+        func startCountdown(then done: @escaping @MainActor () -> Void) {
+            remaining = Self.seconds
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let left = self.remaining else { return }
+                    if left <= 1 {
+                        self.stopCountdown()
+                        done()
+                    } else {
+                        self.remaining = left - 1
+                    }
+                }
+            }
+        }
+
+        func stopCountdown() {
+            timer?.invalidate()
+            timer = nil
+            remaining = nil
+        }
     }
     @StateObject private var form = Form()
 
-    private var ready: Bool { form.typed == "ERASE" && (!form.useFile || form.file != nil) }
+    private var ready: Bool { !form.useFile || form.file != nil }
     private var isMac: Bool { request.system == "macOS" }
 
     var body: some View {
@@ -1251,10 +1278,12 @@ struct RestoreConfirmation: View {
                 }
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
+                .disabled(form.counting)
 
                 if form.useFile {
                     HStack {
                         Button("Choose IPSW…", action: chooseFile)
+                            .disabled(form.counting)
                         Text(form.file?.lastPathComponent ?? "No file chosen")
                             .foregroundStyle(form.file == nil ? .secondary : .primary)
                             .lineLimit(1)
@@ -1276,19 +1305,40 @@ struct RestoreConfirmation: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
-            TextField("Type ERASE to confirm", text: $form.typed)
-                .textFieldStyle(.roundedBorder)
+            if let left = form.remaining {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Erasing the \(request.name) in \(left)…")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .monospacedDigit()
+                    ProgressView(value: Double(Form.seconds - left), total: Double(Form.seconds))
+                        .tint(.red)
+                }
+            }
 
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel, action: cancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Erase and Restore", role: .destructive) { confirm(form.useFile ? form.file : nil) }
+                Button("Cancel", role: .cancel) {
+                    form.stopCountdown()
+                    cancel()
+                }
+                .keyboardShortcut(.cancelAction)
+                if let left = form.remaining {
+                    Button("Stop (\(left))") { form.stopCountdown() }
+                        .keyboardShortcut(.defaultAction)
+                        .monospacedDigit()
+                } else {
+                    Button("Erase and Restore", role: .destructive) {
+                        let file = form.useFile ? form.file : nil
+                        form.startCountdown { confirm(file) }
+                    }
                     .disabled(!ready)
+                }
             }
         }
         .padding(20)
         .frame(width: 420)
+        .onDisappear { form.stopCountdown() }
     }
 
     /// Where to get an IPSW: Mist for macOS; Apple's own files for iPadOS (Mist is macOS-only).
