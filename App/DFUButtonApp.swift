@@ -29,6 +29,8 @@ struct DFUButtonApp: App {
                 Divider()
                 Button("Show Restore Log") { RestoreLog.showLatest() }
                 Button("Open Logs Folder") { RestoreLog.openFolder() }
+                Divider()
+                Button("Setup Checklist…") { NotificationCenter.default.post(name: .showSetup, object: nil) }
             }
         }
     }
@@ -170,6 +172,7 @@ enum PrivilegedDaemon {
     enum Readiness { case ready, needsApproval, failed(String) }
 
     static var isEnabled: Bool { service.status == .enabled }
+    static var status: SMAppService.Status { service.status }
 
     /// Registers the daemon if needed. Registration adds it to Login Items;
     /// until the user allows it there, its status is `.requiresApproval`.
@@ -870,6 +873,7 @@ private let studioDisplayArticle = URL(string: "https://support.apple.com/displa
 
 struct ContentView: View {
     @StateObject private var model = Model()
+    @StateObject private var setup = Setup()
     private var kind: DeviceKind { model.kind }
 
     var body: some View {
@@ -917,6 +921,12 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .padding(.top, 20)
         .padding(.bottom, 18)
+        .background(
+            // A second sheet needs its own anchor view.
+            Color.clear.sheet(isPresented: $setup.showing) { SetupView(setup: setup) }
+        )
+        .onAppear { setup.showIfNeeded() }
+        .onReceive(NotificationCenter.default.publisher(for: .showSetup)) { _ in setup.show() }
         .sheet(item: $model.restoreRequest) { request in
             RestoreConfirmation(request: request,
                                 cancel: { model.restoreRequest = nil },
@@ -1308,5 +1318,208 @@ struct RestoreConfirmation: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url { form.file = url }
+    }
+}
+
+// MARK: - Setup checklist
+
+extension Notification.Name {
+    static let showSetup = Notification.Name("DFUButtonShowSetup")
+}
+
+/// What DFU Button needs, checked on first launch (and whenever something required
+/// is missing), and again from Help → Setup Checklist….
+@MainActor
+final class Setup: ObservableObject {
+    enum State { case ok, missing, optional, info }
+
+    struct Item: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let state: State
+        let action: (title: String, run: () -> Void)?
+    }
+
+    @Published var showing = false
+    @Published private(set) var items: [Item] = []
+    private var timer: Timer?
+    private static let seenKey = "SetupChecklistSeen"
+
+    /// Shows the checklist on first launch, or when something required is missing.
+    func showIfNeeded() {
+        refresh()
+        let firstLaunch = !UserDefaults.standard.bool(forKey: Self.seenKey)
+        if firstLaunch || items.contains(where: { $0.state == .missing }) { show() }
+    }
+
+    func show() {
+        refresh()
+        showing = true
+        // Re-check every 2 seconds while it's open, so approvals and installs show up.
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    func close() {
+        UserDefaults.standard.set(true, forKey: Self.seenKey)
+        timer?.invalidate()
+        timer = nil
+        showing = false
+    }
+
+    var allRequiredOK: Bool { !items.contains { $0.state == .missing } }
+
+    func refresh() {
+        var list: [Item] = []
+
+        // 1. This Mac
+        var arm = Int32(0)
+        var size = MemoryLayout<Int32>.size
+        sysctlbyname("hw.optional.arm64", &arm, &size, nil, 0)
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let macOK = arm == 1 && os.majorVersion >= 14
+        list.append(Item(id: "mac", title: "This Mac",
+                         detail: macOK ? "Apple silicon, macOS \(os.majorVersion).\(os.minorVersion)."
+                                       : "DFU Button needs a Mac with Apple silicon running macOS 14 or later.",
+                         state: macOK ? .ok : .missing, action: nil))
+
+        // 2. Location: the helper is registered for wherever the app is.
+        let inApplications = Bundle.main.bundlePath.hasPrefix("/Applications/")
+        list.append(Item(id: "location", title: "Installed in Applications",
+                         detail: inApplications ? "DFU Button is in your Applications folder."
+                             : "Move DFU Button to Applications before setting up the helper, so it stays registered in one place.",
+                         state: inApplications ? .ok : .optional,
+                         action: inApplications ? nil : ("Show in Finder", {
+                             NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                         })))
+
+        // 3. The privileged helper (Developer ID builds) or the password fallback.
+        if PrivilegedDaemon.available {
+            switch PrivilegedDaemon.status {
+            case .enabled:
+                list.append(Item(id: "helper", title: "Privileged helper",
+                                 detail: "Allowed. DFU Button can talk to the USB-C port controller.",
+                                 state: .ok, action: nil))
+            case .requiresApproval:
+                list.append(Item(id: "helper", title: "Privileged helper",
+                                 detail: "Waiting for your approval: switch on DFU Button in System Settings → General → Login Items & Extensions.",
+                                 state: .missing, action: ("Open Login Items", { PrivilegedDaemon.openLoginItems() })))
+            default:
+                list.append(Item(id: "helper", title: "Privileged helper",
+                                 detail: "Needed to send the DFU request. Setting it up adds DFU Button to Login Items, where you allow it once.",
+                                 state: .missing, action: ("Set Up Helper", {
+                                     if case .needsApproval = PrivilegedDaemon.prepare() { PrivilegedDaemon.openLoginItems() }
+                                 })))
+            }
+        } else {
+            list.append(Item(id: "helper", title: "Administrator access",
+                             detail: "This is a developer build: it asks for an administrator password each time instead of using the helper.",
+                             state: .info, action: nil))
+        }
+
+        // 4. Apple Configurator (optional: for Open Apple Configurator and Erase and Restore)
+        let configurator = Configurator.cfgutilURL != nil
+        list.append(Item(id: "configurator", title: "Apple Configurator",
+                         detail: configurator ? "Installed. Erase and Restore is available."
+                             : "Optional. Needed to revive, restore or erase a device once it's in DFU mode.",
+                         state: configurator ? .ok : .optional,
+                         action: configurator ? nil : ("Get from App Store", { NSWorkspace.shared.open(Configurator.storeURL) })))
+
+        // 5. Touch ID (optional: the password works too)
+        let ctx = LAContext()
+        let touchID = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        list.append(Item(id: "touchid", title: "Touch ID",
+                         detail: touchID ? "Set up. You'll confirm each action with your fingerprint."
+                             : "Not set up or not available. You'll confirm with your account password instead.",
+                         state: touchID ? .ok : .info,
+                         action: touchID ? nil : ("Touch ID Settings", {
+                             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Touch-ID-Settings.extension")!)
+                         })))
+
+        items = list
+    }
+}
+
+struct SetupView: View {
+    @ObservedObject var setup: Setup
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 48, height: 48)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Set up DFU Button").font(.title3.weight(.semibold))
+                    Text(setup.allRequiredOK ? "Everything DFU Button needs is in place."
+                                             : "A couple of things need your attention.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(spacing: 0) {
+                ForEach(setup.items) { item in
+                    row(item)
+                    if item.id != setup.items.last?.id { Divider() }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
+
+            HStack {
+                Text("You can reopen this from Help → Setup Checklist.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(setup.allRequiredOK ? "Get Started" : "Continue Anyway", action: setup.close)
+                    .keyboardShortcut(.defaultAction)
+                    .controlSize(.large)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func row(_ item: Setup.Item) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon(item.state))
+                .foregroundStyle(color(item.state))
+                .font(.title3)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title).font(.callout.weight(.semibold))
+                Text(item.detail)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if let action = item.action {
+                Button(action.title, action: action.run)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func icon(_ s: Setup.State) -> String {
+        switch s {
+        case .ok: "checkmark.circle.fill"
+        case .missing: "exclamationmark.circle.fill"
+        case .optional: "circle.dashed"
+        case .info: "info.circle"
+        }
+    }
+
+    private func color(_ s: Setup.State) -> Color {
+        switch s {
+        case .ok: .green
+        case .missing: .orange
+        case .optional: .secondary
+        case .info: .blue
+        }
     }
 }
