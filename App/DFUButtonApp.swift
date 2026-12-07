@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import AppKit
+import CryptoKit
 import IOKit
 import LocalAuthentication
 import ServiceManagement
@@ -31,6 +32,7 @@ struct DFUButtonApp: App {
                 Divider()
                 Button("Show Restore Log") { RestoreLog.showLatest() }
                 Button("Open Logs Folder") { RestoreLog.openFolder() }
+                Button("Show Downloaded Software") { Firmware.openFolder() }
                 Divider()
                 Button("Setup Checklist…") { NotificationCenter.default.post(name: .showSetup, object: nil) }
             }
@@ -333,6 +335,8 @@ final class Model: ObservableObject {
         let ecid: String     // as Apple Configurator lists it, e.g. "0x1A2B3C4D5E6F"
         let model: String    // e.g. "iPad8,11"
         var ipsw: URL? = nil // a local IPSW file to install instead of downloading the latest
+        var latest: Firmware.Release? = nil   // the newest signed release, when it could be looked up
+        var download: Firmware.Release? = nil // chosen: DFU Button downloads this release first
         var system: String {
             model.hasPrefix("iPad") ? "iPadOS" : model.hasPrefix("Mac") ? "macOS"
                 : model.hasPrefix("iPhone") ? "iOS" : "system software"
@@ -355,6 +359,7 @@ final class Model: ObservableObject {
         var done = false
         var ok = false
         var log: URL? = nil
+        var downloading = false   // DFU Button is still downloading: nothing is erased yet
     }
     @Published var restoreRequest: RestoreRequest?
     @Published private(set) var restoreJob: RestoreJob?
@@ -431,10 +436,23 @@ final class Model: ObservableObject {
                     self.message = "Apple Configurator doesn't see the \(name). Quit Apple Configurator if it's open, then try again."
                     return
                 }
-                self.restoreRequest = RestoreRequest(name: name, port: port, chip: s.chip, ecid: d.ecid, model: d.model)
+                // Look up the newest signed release, so DFU Button can offer to download it.
+                self.phase = .working
+                self.message = "Looking up the latest software…"
+                Task {
+                    let latest = await Firmware.latest(model: d.model)
+                    self.phase = .idle
+                    self.restoreRequest = RestoreRequest(name: name, port: port, chip: s.chip, ecid: d.ecid,
+                                                         model: d.model, latest: latest)
+                }
             }
         }
     }
+
+    private var downloadControl: Firmware.Control?
+
+    /// Stops a download in progress; the partial file is kept, and the next download resumes it.
+    func stopDownload() { downloadControl?.stop() }
 
     /// Runs after the confirmation: Touch ID, then Apple Configurator's restore.
     func startRestore(_ r: RestoreRequest) {
@@ -447,16 +465,71 @@ final class Model: ObservableObject {
                 return
             }
             Notifier.requestPermission()   // asked once, the first time you restore
+            // Keep the Mac awake: a download and restore can take an hour.
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .userInitiated], reason: "Erasing and restoring a device")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            var r = r
+            let software = r.ipsw.map { "IPSW file \($0.path)" }
+                ?? r.download.map { "\(r.system) \($0.version) (\($0.build)), downloaded by DFU Button from \($0.url.absoluteString)" }
+                ?? "latest \(r.system), downloaded by Apple Configurator"
             let log = RestoreLog(header: """
                 DFU Button restore log
                 Started:  \(Date().formatted(date: .abbreviated, time: .standard))
                 Device:   \(r.model.isEmpty ? r.name : r.model) on \(r.port)\(r.chip.isEmpty ? "" : ", chip \(r.chip)")
                 ECID:     \(r.ecid)
-                Software: \(r.ipsw.map { "IPSW file \($0.path)" } ?? "latest \(r.system), downloaded by Apple Configurator")
+                Software: \(software)
                 """)
             self.restoreJob = RestoreJob(name: r.name, status: "Starting Apple Configurator…", log: log.url)
+
+            // DFU Button downloads the software first, if that was chosen. Nothing is erased
+            // until it's downloaded and its checksum matches.
+            if let release = r.download {
+                let control = Firmware.Control()
+                self.downloadControl = control
+                self.restoreJob?.downloading = true
+                self.restoreJob?.status = "Connecting to Apple…"
+                let fetched = await Task.detached {
+                    Firmware.download(release, control: control, log: log) { message, fraction in
+                        Task { @MainActor in
+                            self.restoreJob?.status = message
+                            if let fraction, fraction != self.restoreJob?.fraction {
+                                self.restoreJob?.fraction = fraction
+                                self.restoreJob?.fractionAt = Date()
+                            }
+                        }
+                    }
+                }.value
+                self.downloadControl = nil
+                switch fetched {
+                case .success(let file):
+                    r.ipsw = file
+                    self.restoreJob?.downloading = false
+                    self.restoreJob?.fraction = nil
+                    self.restoreJob?.fractionAt = nil
+                    self.restoreJob?.status = "Starting Apple Configurator…"
+                    log.note("Restoring from \(file.path)")
+                case .failure(let failure):
+                    let message: String
+                    switch failure {
+                    case .stopped: message = "Download stopped. Nothing was erased. Next time, the download picks up where it stopped."
+                    case .failed(let why): message = why
+                    }
+                    log.note(message)
+                    log.close()
+                    self.restoreJob?.downloading = false
+                    self.restoreJob?.done = true
+                    self.restoreJob?.ok = false
+                    self.restoreJob?.status = message
+                    if case .failed = failure {
+                        Notifier.post(title: "The \(r.name)'s download didn't finish", body: message)
+                    }
+                    return
+                }
+            }
+            let ipsw = r.ipsw
             let result = await Task.detached {
-                Configurator.restore(ecid: r.ecid, ipsw: r.ipsw, log: log) { message, fraction in
+                Configurator.restore(ecid: r.ecid, ipsw: ipsw, log: log) { message, fraction in
                     Task { @MainActor in
                         if let message { self.restoreJob?.status = message }
                         if let fraction, fraction != self.restoreJob?.fraction {
@@ -835,6 +908,237 @@ enum Notifier {
 
 /// Restore logs: everything Apple Configurator prints during a restore, one file per
 /// restore, in ~/Library/Logs/DFU Button. Help → Show Restore Log opens the latest.
+// MARK: - Firmware download
+
+/// Finds the signed IPSW for a device model and downloads it from Apple: resuming after
+/// a drop, reconnecting when a connection is slow, and checking the SHA-256 checksum.
+/// Files are kept in ~/Downloads/DFU Button, so the next restore of that model can reuse them.
+///
+/// The list of signed releases comes from ipsw.me. Only files on Apple's own servers are
+/// downloaded, and a restore only accepts software Apple has signed for the device, so
+/// the checksum is a check for damage in transit, not the root of trust.
+enum Firmware {
+    struct Release: Sendable, Equatable {
+        let model: String       // "iPad8,11"
+        let version: String     // "27.2.1"
+        let build: String       // "24B156"
+        let url: URL            // https://updates.cdn-apple.com/…/…_Restore.ipsw
+        let size: Int64
+        let sha256: String      // lowercase hex
+        var fileName: String { url.lastPathComponent }
+        var file: URL { Firmware.folder.appendingPathComponent(fileName) }
+        var partial: URL { Firmware.folder.appendingPathComponent(fileName + ".download") }
+        /// Already downloaded and checked (its checksum is checked again before each restore).
+        var isDownloaded: Bool { Firmware.fileSize(file) == size }
+    }
+
+    static var folder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/DFU Button", isDirectory: true)
+    }
+
+    /// The newest release Apple is signing for `model`, or nil (offline, unknown model, …).
+    static func latest(model: String) async -> Release? {
+        guard !model.isEmpty,
+              let name = model.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ","))),
+              let api = URL(string: "https://api.ipsw.me/v4/device/\(name)?type=ipsw") else { return nil }
+        var request = URLRequest(url: api, timeoutInterval: 10)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let firmwares = json["firmwares"] as? [[String: Any]] else { return nil }
+        let releases: [Release] = firmwares.compactMap { f in
+            guard f["signed"] as? Bool == true,
+                  let link = f["url"] as? String, let url = URL(string: link), isApple(url),
+                  url.pathExtension.lowercased() == "ipsw",
+                  let size = (f["filesize"] as? NSNumber)?.int64Value, size > 0, size < 64 << 30,
+                  let sha = (f["sha256sum"] as? String)?.lowercased(), sha.count == 64,
+                  sha.allSatisfy(\.isHexDigit) else { return nil }
+            return Release(model: model, version: f["version"] as? String ?? "", build: f["buildid"] as? String ?? "",
+                           url: url, size: size, sha256: sha)
+        }
+        // ipsw.me lists newest first; sort anyway, by version number.
+        return releases.max { $0.version.compare($1.version, options: .numeric) == .orderedAscending }
+    }
+
+    /// Only download from Apple (apple.com, or its download servers on cdn-apple.com), over HTTPS.
+    static func isApple(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        return ["apple.com", "cdn-apple.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    static func fileSize(_ url: URL) -> Int64? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+    }
+
+    /// Lets the window stop a download (it resumes from where it stopped next time).
+    final class Control: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+        private var process: Process?
+
+        var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+
+        func stop() {
+            lock.lock()
+            stopped = true
+            let p = process
+            lock.unlock()
+            if let p, p.isRunning { p.terminate() }
+        }
+
+        /// Runs `p`, unless stop() came first. False if stopped.
+        func run(_ p: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !stopped, (try? p.run()) != nil else { return false }
+            process = p
+            return true
+        }
+    }
+
+    enum Failure: Error { case stopped, failed(String) }
+
+    /// Downloads `r` to its file in `folder` and checks its checksum. Blocking.
+    /// `onUpdate` gets a status line and the fraction done.
+    static func download(_ r: Release, control: Control, log: RestoreLog,
+                         onUpdate: @escaping @Sendable (String, Double?) -> Void) -> Result<URL, Failure> {
+        let fm = FileManager.default
+        let gb = ByteCountFormatter()
+        gb.countStyle = .file
+        let label = "\(r.model.hasPrefix("Mac") ? "macOS" : r.model.hasPrefix("iPad") ? "iPadOS" : "the software") \(r.version)"
+
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            return .failure(.failed("DFU Button couldn't create the Downloads › DFU Button folder. If you didn't allow access to Downloads, allow it in System Settings → Privacy & Security → Files and Folders."))
+        }
+
+        if fileSize(r.file) == r.size {
+            log.note("Using \(r.file.path), downloaded before.")
+        } else {
+            // A partial file bigger than the release is damaged: start over.
+            if let have = fileSize(r.partial), have > r.size { try? fm.removeItem(at: r.partial) }
+            if !fm.fileExists(atPath: r.partial.path), !fm.createFile(atPath: r.partial.path, contents: nil) {
+                return .failure(.failed("DFU Button couldn't save to Downloads › DFU Button. If you didn't allow access to Downloads, allow it in System Settings → Privacy & Security → Files and Folders."))
+            }
+            let have = fileSize(r.partial) ?? 0
+            let needed = r.size - have + (2 << 30)   // plus room to spare
+            if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage, free < needed {
+                return .failure(.failed("There isn't enough free space to download \(label): it needs \(gb.string(fromByteCount: needed)), and \(gb.string(fromByteCount: free)) is free."))
+            }
+            log.note("Downloading \(r.url.absoluteString) (\(r.size) bytes) to \(r.partial.path)" +
+                     (have > 0 ? ", resuming at \(have) bytes" : ""))
+
+            var attempt = 0, stalls = 0
+            while (fileSize(r.partial) ?? 0) < r.size {
+                if control.isStopped { return .failure(.stopped) }
+                attempt += 1
+                let before = fileSize(r.partial) ?? 0
+                // Resume where the file ends. A connection slower than 2 MB/s for 20 seconds
+                // is dropped and a new one made: one slow connection to Apple's servers can
+                // be 500 times slower than the next.
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+                p.arguments = ["--fail", "--location", "--silent", "--show-error",
+                               "--proto", "=https", "--proto-redir", "=https",
+                               "--connect-timeout", "20", "--speed-limit", "2000000", "--speed-time", "20",
+                               "--continue-at", "-", "--output", r.partial.path, r.url.absoluteString]
+                let err = Pipe()
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = err
+                p.standardInput = FileHandle.nullDevice
+                guard control.run(p) else {
+                    return control.isStopped ? .failure(.stopped) : .failure(.failed("DFU Button couldn't start the download."))
+                }
+                var last = (bytes: before, at: Date()), speed = 0.0
+                while p.isRunning {
+                    Thread.sleep(forTimeInterval: 1)
+                    let now = fileSize(r.partial) ?? 0, t = Date()
+                    let dt = t.timeIntervalSince(last.at)
+                    if dt > 0 { speed = speed == 0 ? Double(now - last.bytes) / dt : speed * 0.7 + Double(now - last.bytes) / dt * 0.3 }
+                    last = (now, t)
+                    let rate = speed > 0 ? " · \(gb.string(fromByteCount: Int64(speed)))/s" : ""
+                    onUpdate("Downloading \(label): \(gb.string(fromByteCount: now)) of \(gb.string(fromByteCount: r.size))\(rate)",
+                             Double(now) / Double(r.size))
+                }
+                let message = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let after = fileSize(r.partial) ?? 0
+                log.note("Attempt \(attempt): curl exited \(p.terminationStatus) at \(after) bytes" +
+                         (message.isEmpty ? "" : ": \(message)"))
+                if control.isStopped { return .failure(.stopped) }
+                if after > r.size { try? fm.removeItem(at: r.partial); fm.createFile(atPath: r.partial.path, contents: nil) }
+                if p.terminationStatus == 23 {
+                    return .failure(.failed("DFU Button couldn't write the download to Downloads › DFU Button. Check that there's space, and that DFU Button may use the Downloads folder (System Settings → Privacy & Security → Files and Folders)."))
+                }
+                stalls = after > before ? 0 : stalls + 1
+                if stalls >= 6 {
+                    return .failure(.failed("The download from Apple isn't making progress. Check the network connection, then try again: it resumes where it stopped." +
+                                            (message.isEmpty ? "" : " (\(message))")))
+                }
+                if after < r.size {
+                    onUpdate("Reconnecting to Apple…", Double(after) / Double(r.size))
+                    Thread.sleep(forTimeInterval: Double(min(2 * max(stalls, 1), 10)))
+                }
+            }
+        }
+
+        // Check the checksum: the downloaded file, or the one from before.
+        let candidate = fileSize(r.file) == r.size ? r.file : r.partial
+        onUpdate("Checking the download…", 0)
+        guard let digest = sha256(of: candidate, total: r.size, control: control, onProgress: { f in
+            onUpdate("Checking the download…", f)
+        }) else {
+            return control.isStopped ? .failure(.stopped) : .failure(.failed("DFU Button couldn't read the download to check it."))
+        }
+        log.note("SHA-256 \(digest), expected \(r.sha256)")
+        guard digest == r.sha256 else {
+            try? fm.removeItem(at: candidate)
+            return .failure(.failed("The download was damaged: its checksum doesn't match Apple's. It has been deleted; try again to download it afresh. Nothing was erased."))
+        }
+        if candidate == r.partial {
+            try? fm.removeItem(at: r.file)
+            do { try fm.moveItem(at: r.partial, to: r.file) } catch {
+                return .failure(.failed("DFU Button couldn't rename the finished download: \(error.localizedDescription)"))
+            }
+        }
+        log.note("Checked: \(r.file.path)")
+        return .success(r.file)
+    }
+
+    /// SHA-256 as lowercase hex, or nil if the file can't be read or `control` stopped it.
+    static func sha256(of url: URL, total: Int64, control: Control,
+                       onProgress: @escaping @Sendable (Double) -> Void) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        var hasher = SHA256()
+        var done: Int64 = 0, lastReport = Date.distantPast
+        while true {
+            if control.isStopped { return nil }
+            // read(upToCount:) returns nil or empty data at the end of the file, and throws on errors.
+            let chunk: Data
+            do {
+                chunk = try autoreleasepool { try h.read(upToCount: 8 << 20) } ?? Data()
+            } catch { return nil }
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            done += Int64(chunk.count)
+            if Date().timeIntervalSince(lastReport) > 0.5 {
+                lastReport = Date()
+                onProgress(total > 0 ? min(1, Double(done) / Double(total)) : 0)
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    @MainActor static func openFolder() {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(folder)
+    }
+}
+
 final class RestoreLog: @unchecked Sendable {
     static var folder: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DFU Button", isDirectory: true)
@@ -989,11 +1293,7 @@ struct ContentView: View {
         .sheet(item: $model.restoreRequest) { request in
             RestoreConfirmation(request: request,
                                 cancel: { model.restoreRequest = nil },
-                                confirm: { ipsw in
-                                    var r = request
-                                    r.ipsw = ipsw
-                                    model.startRestore(r)
-                                })
+                                confirm: { model.startRestore($0) })
         }
     }
 
@@ -1275,6 +1575,7 @@ struct ContentView: View {
             .frame(width: 130, height: 130)
 
             Text(job.done ? (job.ok ? "The \(job.name) is restored" : "The restore didn't finish")
+                          : job.downloading ? "Downloading the software for the \(job.name)…"
                           : "Erasing and restoring the \(job.name)…")
                 .font(.headline)
             if !job.done {
@@ -1307,13 +1608,22 @@ struct ContentView: View {
                 if let log = job.log {
                     Button("Show Log") { NSWorkspace.shared.open(log) }
                 }
+                if job.downloading {
+                    Button("Stop Download", action: model.stopDownload)
+                        .help("Stop downloading. Nothing has been erased, and the download resumes next time.")
+                }
                 if job.done {
                     Button("Done", action: model.dismissRestore)
                         .keyboardShortcut(.defaultAction)
                 }
             }
             .controlSize(.large)
-            if !job.done {
+            if job.downloading {
+                Text("Nothing is erased until the download finishes and its checksum matches Apple's.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            } else if !job.done {
                 Text("Keep the cable connected. This can take a while, especially if the software needs to download first.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1385,14 +1695,18 @@ struct ContentView: View {
 struct RestoreConfirmation: View {
     let request: Model.RestoreRequest
     let cancel: () -> Void
-    let confirm: (URL?) -> Void
+    let confirm: (Model.RestoreRequest) -> Void
+
+    /// Where the software comes from.
+    enum Source: Hashable { case download, configurator, file }
 
     /// The sheet's state. (An ObservableObject rather than @State: @State is a macro, and
     /// the Command Line Tools ship without SwiftUI's macro plugin.)
     @MainActor final class Form: ObservableObject {
         static let seconds = 10
-        @Published var useFile = false
+        @Published var source: Source = .configurator
         @Published var file: URL?
+        var useFile: Bool { source == .file }
         @Published private(set) var remaining: Int?   // seconds left while counting down
         private var timer: Timer?
 
@@ -1423,6 +1737,23 @@ struct RestoreConfirmation: View {
     @StateObject private var form = Form()
 
     private var ready: Bool { !form.useFile || form.file != nil }
+    private var bytes: ByteCountFormatter { let f = ByteCountFormatter(); f.countStyle = .file; return f }
+
+    private var installs: String {
+        switch form.source {
+        case .file: "Apple Configurator will install the software in the IPSW file"
+        case .download: "DFU Button will download \(request.system) \(request.latest?.version ?? ""), then Apple Configurator will install it"
+        case .configurator: "Apple Configurator will install the latest \(request.system)"
+        }
+    }
+
+    /// The request as confirmed, with the chosen software.
+    private var confirmed: Model.RestoreRequest {
+        var r = request
+        r.ipsw = form.useFile ? form.file : nil
+        r.download = form.source == .download ? request.latest : nil
+        return r
+    }
     private var isMac: Bool { request.system == "macOS" }
 
     var body: some View {
@@ -1431,7 +1762,7 @@ struct RestoreConfirmation: View {
                 .font(.headline)
                 .foregroundStyle(.red)
 
-            Text("Everything on it will be erased, and Apple Configurator will install \(form.useFile ? "the software in the IPSW file" : "the latest \(request.system)"). This can't be undone.")
+            Text("Everything on it will be erased, and \(installs). This can't be undone.")
                 .fixedSize(horizontal: false, vertical: true)
 
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
@@ -1445,9 +1776,13 @@ struct RestoreConfirmation: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Software").font(.callout.weight(.semibold))
-                Picker("Software", selection: $form.useFile) {
-                    Text("Latest \(request.system) from Apple (Apple Configurator downloads it)").tag(false)
-                    Text("An IPSW file on this Mac").tag(true)
+                Picker("Software", selection: $form.source) {
+                    if let latest = request.latest {
+                        Text("\(request.system) \(latest.version), downloaded by DFU Button (\(latest.isDownloaded ? "already downloaded" : bytes.string(fromByteCount: latest.size)))")
+                            .tag(Source.download)
+                    }
+                    Text("Latest \(request.system) from Apple (Apple Configurator downloads it)").tag(Source.configurator)
+                    Text("An IPSW file on this Mac").tag(Source.file)
                 }
                 .pickerStyle(.radioGroup)
                 .labelsHidden()
@@ -1469,7 +1804,9 @@ struct RestoreConfirmation: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Label("Activation Lock stays on. To set it up again you'll need its Apple Account, or your MDM's bypass code. Devices in Apple Business Manager re-enroll in your MDM.", systemImage: "lock")
-                if !form.useFile {
+                if form.source == .download {
+                    Label("DFU Button downloads it from Apple, resumes if the connection drops, and checks it against Apple's checksum before anything is erased. It's kept in Downloads › DFU Button for next time.", systemImage: "arrow.down.circle")
+                } else if form.source == .configurator {
                     Label("If the software isn't downloaded yet, Apple Configurator downloads it first (several GB). On a slow connection, use an IPSW file instead.", systemImage: "arrow.down.circle")
                 }
                 Label("Keep the cable connected until it finishes. Quit Apple Configurator first if it's open.", systemImage: "cable.connector")
@@ -1502,8 +1839,8 @@ struct RestoreConfirmation: View {
                     Button("Cancel", role: .cancel, action: cancel)
                         .keyboardShortcut(.cancelAction)
                     Button("Erase and Restore", role: .destructive) {
-                        let file = form.useFile ? form.file : nil
-                        form.startCountdown { confirm(file) }
+                        let r = confirmed
+                        form.startCountdown { confirm(r) }
                     }
                     .disabled(!ready)
                 }
@@ -1512,6 +1849,7 @@ struct RestoreConfirmation: View {
         .padding(20)
         .frame(width: 420)
         .onExitCommand(perform: form.counting ? { form.stopCountdown() } : nil)   // Escape stops the countdown
+        .onAppear { if request.latest != nil { form.source = .download } }
         .onDisappear { form.stopCountdown() }
     }
 
