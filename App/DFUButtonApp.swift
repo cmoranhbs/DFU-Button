@@ -266,6 +266,7 @@ struct ConnectedDevice: Identifiable, Equatable {
     let isTarget: Bool      // the helper's default DFU target
     let inDFU: Bool         // in DFU mode right now
     let chip: String        // its chip ID while in DFU, e.g. "8103"
+    let ecid: String        // its ECID (hex) while in DFU, for Apple Configurator
     var id: String { port.isEmpty ? "dfu:\(chip)" : port }
     var linked: Bool { !port.isEmpty }
     /// "USB-C 2" from "Port-USB-C@2".
@@ -273,20 +274,22 @@ struct ConnectedDevice: Identifiable, Equatable {
         port.replacingOccurrences(of: "Port-", with: "").replacingOccurrences(of: "@", with: " ")
     }
 
-    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target|dfu|<chip>`
-    /// and `DFU: <chip>` (a DFU device that couldn't be linked to a port).
+    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target|dfu|<chip>|<ecid>`
+    /// and `DFU: <chip>|<ecid>` (a DFU device that couldn't be linked to a port).
     static func parse(_ output: String) -> [ConnectedDevice] {
         output.split(whereSeparator: \.isNewline).compactMap { line in
             if line.hasPrefix("DFU: ") {
-                return ConnectedDevice(port: "", name: "A device", supported: true, reason: "",
-                                       isTarget: false, inDFU: true, chip: String(line.dropFirst(5)))
+                let f = line.dropFirst(5).split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                    .map(String.init)
+                return ConnectedDevice(port: "", name: "A device", supported: true, reason: "", isTarget: false,
+                                       inDFU: true, chip: f[0], ecid: f.count > 1 ? f[1] : "")
             }
             guard line.hasPrefix("DEV: ") else { return nil }
-            let f = line.dropFirst(5).split(separator: "|", maxSplits: 6, omittingEmptySubsequences: false)
+            let f = line.dropFirst(5).split(separator: "|", maxSplits: 7, omittingEmptySubsequences: false)
                 .map(String.init)
-            guard f.count == 7 else { return nil }
+            guard f.count == 8 else { return nil }
             return ConnectedDevice(port: f[0], name: f[1], supported: f[2] == "supported", reason: f[3],
-                                   isTarget: f[4] == "target", inDFU: f[5] == "dfu", chip: f[6])
+                                   isTarget: f[4] == "target", inDFU: f[5] == "dfu", chip: f[6], ecid: f[7])
         }
     }
 }
@@ -299,6 +302,28 @@ final class Model: ObservableObject {
     @Published private(set) var selectedID: String?                // the device the window acts on
     @Published var phase: Phase = .idle
     @Published var message = ""
+
+    /// Erase and Restore: the confirmation being shown, and the restore in progress.
+    struct RestoreRequest: Identifiable {
+        let id = UUID()
+        let name: String     // "iPad"
+        let port: String     // "USB-C 1"
+        let chip: String
+        let ecid: String     // as Apple Configurator lists it, e.g. "0x1A2B3C4D5E6F"
+        let model: String    // e.g. "iPad8,11"
+        var system: String {
+            model.hasPrefix("iPad") ? "iPadOS" : model.hasPrefix("Mac") ? "macOS"
+                : model.hasPrefix("iPhone") ? "iOS" : "system software"
+        }
+    }
+    struct RestoreJob {
+        let name: String
+        var status: String
+        var done = false
+        var ok = false
+    }
+    @Published var restoreRequest: RestoreRequest?
+    @Published private(set) var restoreJob: RestoreJob?
 
     private var userChoice: String?          // set when the user clicks a device
     private var names: [String: String] = [:] // last real name seen on each port
@@ -340,6 +365,66 @@ final class Model: ObservableObject {
         guard let s = selected, s.inDFU || previewDFU else { return false }
         if s.linked { return true }
         return devices.filter { $0.linked && $0.supported }.count <= 1 && devices.filter { !$0.linked }.count == 1
+    }
+
+    /// Erase and Restore is offered for a device in DFU whose ECID is known, when
+    /// Apple Configurator is installed.
+    var canOfferRestore: Bool {
+        guard let s = selected, s.inDFU, !s.ecid.isEmpty else { return false }
+        return Configurator.cfgutilURL != nil
+    }
+
+    /// Checks that Apple Configurator sees exactly this device, then asks for confirmation.
+    func prepareRestore() {
+        guard let s = selected, s.inDFU, !s.ecid.isEmpty, restoreJob == nil else { return }
+        let name = shortName(s), port = s.linked ? s.portLabel : "an unknown port"
+        phase = .working
+        message = "Checking with Apple Configurator…"
+        Task.detached {
+            let devices = Configurator.devices()
+            await MainActor.run {
+                self.phase = .idle
+                guard let devices else {
+                    self.phase = .failure
+                    self.message = "Apple Configurator couldn't list devices. Quit Apple Configurator if it's open, then try again."
+                    return
+                }
+                guard let d = devices.first(where: { Configurator.sameECID($0.ecid, s.ecid) }) else {
+                    self.phase = .failure
+                    self.message = "Apple Configurator doesn't see the \(name). Quit Apple Configurator if it's open, then try again."
+                    return
+                }
+                self.restoreRequest = RestoreRequest(name: name, port: port, chip: s.chip, ecid: d.ecid, model: d.model)
+            }
+        }
+    }
+
+    /// Runs after the confirmation: Touch ID, then Apple Configurator's restore.
+    func startRestore(_ r: RestoreRequest) {
+        restoreRequest = nil
+        Task {
+            let auth = await UserPresence.confirm("erase and restore the \(r.name)")
+            guard auth.ok else {
+                self.phase = auth.message == "Cancelled." ? .idle : .failure
+                self.message = auth.message
+                return
+            }
+            self.restoreJob = RestoreJob(name: r.name, status: "Starting Apple Configurator…")
+            let result = await Task.detached {
+                Configurator.restore(ecid: r.ecid) { line in
+                    Task { @MainActor in self.restoreJob?.status = line }
+                }
+            }.value
+            self.restoreJob?.done = true
+            self.restoreJob?.ok = result.ok
+            self.restoreJob?.status = result.message
+        }
+    }
+
+    func dismissRestore() {
+        restoreJob = nil
+        phase = .idle
+        refresh()
     }
 
     func select(_ d: ConnectedDevice) {
@@ -458,6 +543,104 @@ enum Configurator {
 
     static var appURL: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) }
 
+    /// Apple Configurator's command-line tool, used from inside the app, so its
+    /// Automation Tools don't need to be installed.
+    static var cfgutilURL: URL? {
+        guard let app = appURL else { return nil }
+        let tool = app.appendingPathComponent("Contents/MacOS/cfgutil")
+        return FileManager.default.isExecutableFile(atPath: tool.path) ? tool : nil
+    }
+
+    struct Device {
+        let ecid: String    // "0x1A2B3C4D5E6F"
+        let model: String   // "iPad8,11"
+    }
+
+    /// The devices Apple Configurator sees right now, or nil if it couldn't tell. Blocking.
+    static func devices() -> [Device]? {
+        guard let tool = cfgutilURL else { return nil }
+        let p = Process()
+        p.executableURL = tool
+        p.arguments = ["--timeout", "10", "--format", "JSON", "list"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let output = json["Output"] as? [String: Any] ?? [:]
+        return output.values.compactMap { entry in
+            guard let d = entry as? [String: Any], let ecid = d["ECID"] as? String else { return nil }
+            return Device(ecid: ecid, model: d["deviceType"] as? String ?? "")
+        }
+    }
+
+    /// Compares ECIDs written as "0x1A2B…" or "1A2B…", ignoring case and leading zeros.
+    static func sameECID(_ a: String, _ b: String) -> Bool {
+        func value(_ s: String) -> UInt64? {
+            let hex = s.lowercased().hasPrefix("0x") ? String(s.dropFirst(2)) : s
+            return UInt64(hex, radix: 16)
+        }
+        guard let x = value(a), let y = value(b) else { return false }
+        return x == y
+    }
+
+    /// Runs `cfgutil --ecid <ecid> --progress restore`, which erases the device and
+    /// installs the latest software, reporting each line of output. Blocking.
+    static func restore(ecid: String, onLine: @escaping @Sendable (String) -> Void) -> (ok: Bool, message: String) {
+        guard let tool = cfgutilURL else { return (false, "Apple Configurator isn't installed.") }
+        let p = Process()
+        p.executableURL = tool
+        p.arguments = ["--ecid", ecid, "--progress", "restore"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        let lines = LineBuffer()
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            for line in lines.append(handle.availableData) { onLine(line) }
+        }
+        do { try p.run() } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            return (false, "Couldn't start Apple Configurator: \(error.localizedDescription)")
+        }
+        p.waitUntilExit()
+        pipe.fileHandleForReading.readabilityHandler = nil
+        for line in lines.append(pipe.fileHandleForReading.readDataToEndOfFile(), flush: true) { onLine(line) }
+        if p.terminationStatus == 0 { return (true, "Restore finished. The device starts up like a new one.") }
+        let last = lines.last ?? "Apple Configurator stopped with error \(p.terminationStatus)."
+        return (false, "Restore failed: \(last)")
+    }
+}
+
+/// Splits streamed output into lines (thread-safe; called from a pipe's handler).
+final class LineBuffer: @unchecked Sendable {
+    private var pending = Data()
+    private(set) var last: String?
+    private let lock = NSLock()
+
+    func append(_ data: Data, flush: Bool = false) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.append(data)
+        var out: [String] = []
+        while let nl = pending.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let line = String(decoding: pending[pending.startIndex..<nl], as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
+            pending.removeSubrange(pending.startIndex...nl)
+            if !line.isEmpty { out.append(line); last = line }
+        }
+        if flush, !pending.isEmpty {
+            let line = String(decoding: pending, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            pending.removeAll()
+            if !line.isEmpty { out.append(line); last = line }
+        }
+        return out
+    }
+}
+
+extension Configurator {
+
     static func open() {
         if let url = appURL {
             NSWorkspace.shared.openApplication(at: url, configuration: .init())
@@ -482,14 +665,22 @@ struct ContentView: View {
         VStack(spacing: 16) {
             deviceList
 
-            if model.selectedInDFU { dfuPanel } else { dfuButton }
+            if let job = model.restoreJob {
+                restorePanel(job)
+            } else if model.selectedInDFU {
+                dfuPanel
+            } else {
+                dfuButton
+            }
 
-            Text(detailText)
+            if model.restoreJob == nil {
+                Text(detailText)
                 .font(.callout)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(model.phase == .failure ? .red : .secondary)
                 .frame(maxWidth: .infinity, minHeight: 36, alignment: .top)
                 .padding(.horizontal, 4)
+            }
 
             if model.phase == .needsApproval {
                 Button("Open Login Items Settings", action: PrivilegedDaemon.openLoginItems)
@@ -515,6 +706,11 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .padding(.top, 20)
         .padding(.bottom, 18)
+        .sheet(item: $model.restoreRequest) { request in
+            RestoreConfirmation(request: request,
+                                cancel: { model.restoreRequest = nil },
+                                confirm: { model.startRestore(request) })
+        }
     }
 
     // MARK: Devices
@@ -674,10 +870,58 @@ struct ContentView: View {
                 }
                 .disabled(!model.canExitDFU)
                 .help(model.canExitDFU ? "Restart it normally" : "Unplug the other devices first")
+
+                if model.canOfferRestore {
+                    Button(role: .destructive, action: model.prepareRestore) {
+                        Label("Erase and Restore…", systemImage: "exclamationmark.arrow.circlepath")
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .help("Erase everything on it and install the latest software, using Apple Configurator")
+                }
             }
             .controlSize(.large)
             .disabled(model.phase == .working)
             .frame(width: 260)
+        }
+    }
+
+    // A restore is running (or just finished).
+    private func restorePanel(_ job: Model.RestoreJob) -> some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill((job.done ? (job.ok ? Color.green : Color.red) : Color.orange).gradient)
+                    .shadow(color: .orange.opacity(0.35), radius: 14, y: 6)
+                if job.done {
+                    Image(systemName: job.ok ? "checkmark" : "xmark")
+                        .font(.system(size: 38, weight: .bold))
+                        .foregroundStyle(.white)
+                } else {
+                    ProgressView().controlSize(.large).tint(.white)
+                }
+            }
+            .frame(width: 130, height: 130)
+
+            Text(job.done ? (job.ok ? "The \(job.name) is restored" : "The restore didn't finish")
+                          : "Erasing and restoring the \(job.name)…")
+                .font(.headline)
+            Text(job.status)
+                .font(.callout)
+                .foregroundStyle(job.done && !job.ok ? .red : .secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(4)
+                .frame(maxWidth: .infinity)
+            if job.done {
+                Button("Done", action: model.dismissRestore)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+            } else {
+                Text("Keep the cable connected. This can take a while, especially if the software needs to download first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
     }
 
@@ -721,5 +965,58 @@ struct ContentView: View {
             return why + " Connect a Mac by its DFU port, or a USB‑C iPad." + display
         }
         return kind.instructions
+    }
+}
+
+/// Confirmation for Erase and Restore: says exactly what will happen, and needs "ERASE" typed.
+struct RestoreConfirmation: View {
+    let request: Model.RestoreRequest
+    let cancel: () -> Void
+    let confirm: () -> Void
+    /// What's been typed. (An ObservableObject rather than @State: @State is a macro, and
+    /// the Command Line Tools ship without SwiftUI's macro plugin.)
+    final class Typed: ObservableObject { @Published var text = "" }
+    @StateObject private var typed = Typed()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Erase and restore the \(request.name)?", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .foregroundStyle(.red)
+
+            Text("Everything on it will be erased, and Apple Configurator will install the latest \(request.system). This can't be undone.")
+                .fixedSize(horizontal: false, vertical: true)
+
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                GridRow { Text("Device").foregroundStyle(.secondary); Text(request.model.isEmpty ? request.name : request.model) }
+                GridRow { Text("Port").foregroundStyle(.secondary); Text(request.port) }
+                if !request.chip.isEmpty {
+                    GridRow { Text("Chip").foregroundStyle(.secondary); Text(request.chip) }
+                }
+            }
+            .font(.callout)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Activation Lock stays on. To set it up again you'll need its Apple Account, or your MDM's bypass code. Devices in Apple Business Manager re-enroll in your MDM.", systemImage: "lock")
+                Label("If the software isn't downloaded yet, Apple Configurator downloads it first (several GB).", systemImage: "arrow.down.circle")
+                Label("Keep the cable connected until it finishes.", systemImage: "cable.connector")
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            TextField("Type ERASE to confirm", text: $typed.text)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Erase and Restore", role: .destructive, action: confirm)
+                    .disabled(typed.text != "ERASE")
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
     }
 }

@@ -216,6 +216,7 @@ typedef struct {
     char usbName[64];     /* name of an Apple USB device on this port, e.g. "iPad" */
     bool inDFU;           /* an "Apple Mobile Device (DFU Mode)" (05AC:1227) is on this port */
     char chip[16];        /* its CPID, e.g. "8103" */
+    char ecid[24];        /* its ECID as hex, e.g. "1A2B3C4D5E6F", for Apple Configurator */
     char label[80];       /* best name for the device on this port, "" if nothing is connected */
     Support support;      /* can DFU Button put it into DFU mode? */
     const char *why;      /* short reason when support == SUPPORT_NO */
@@ -358,6 +359,7 @@ static void classify_port(Port *p) {
 
 /* DFU-mode devices that couldn't be linked to a USB-C port (filled by list_ports). */
 static char g_unmappedDFU[4][16];
+static char g_unmappedECID[4][24];
 static int g_nUnmappedDFU = 0;
 
 /* Links Apple USB devices to their USB-C port. Each USB controller port entry
@@ -405,7 +407,7 @@ static void attach_usb(Port *ports, int n) {
                 p = &ports[i];
 
         if (dfu) {
-            char serial[256], chip[16] = "";
+            char serial[256], chip[16] = "", ecid[24] = "";
             CFTypeRef sv = IORegistryEntryCreateCFProperty(d, CFSTR("kUSBSerialNumberString"), kCFAllocatorDefault, 0);
             cf_string(sv, serial, sizeof serial);
             if (sv)
@@ -413,10 +415,22 @@ static void attach_usb(Port *ports, int n) {
             const char *c = strstr(serial, "CPID:");
             if (c && sscanf(c + 5, "%15[0-9A-Fa-f]", chip) != 1)
                 chip[0] = 0;
+            /* "ECID:000A1B2C3D4E5F60": keep it without leading zeros, as cfgutil shows it. */
+            const char *e = strstr(serial, "ECID:");
+            if (e && sscanf(e + 5, "%23[0-9A-Fa-f]", ecid) == 1) {
+                size_t z = strspn(ecid, "0");
+                if (z == strlen(ecid))
+                    z = strlen(ecid) - 1;
+                memmove(ecid, ecid + z, strlen(ecid + z) + 1);
+            } else {
+                ecid[0] = 0;
+            }
             if (p) {
                 p->inDFU = true;
                 snprintf(p->chip, sizeof p->chip, "%s", chip);
+                snprintf(p->ecid, sizeof p->ecid, "%s", ecid);
             } else if (g_nUnmappedDFU < 4) {
+                snprintf(g_unmappedECID[g_nUnmappedDFU], sizeof g_unmappedECID[0], "%s", ecid);
                 snprintf(g_unmappedDFU[g_nUnmappedDFU++], sizeof g_unmappedDFU[0], "%s", chip);
             }
         } else if (p && !p->usbName[0]) {
@@ -588,10 +602,10 @@ static int cmd_detect(void) {
 }
 
 /* Read-only, works without root: every device on a USB-C port, one line each:
- *   DEV: <port>|<label>|supported|unsupported|<reason>|target|dfu|<chip>
+ *   DEV: <port>|<label>|supported|unsupported|<reason>|target|dfu|<chip>|<ecid>
  * "target" marks the device `dfu` would use by default, "dfu" a device that is
  * in DFU mode (with its chip ID). A DFU device that can't be linked to a port
- * is reported as "DFU: <chip>". Ends with "OK: <count>". */
+ * is reported as "DFU: <chip>|<ecid>". Ends with "OK: <count>". */
 static int cmd_list(void) {
     g_quiet = true;
     Port ports[16];
@@ -601,9 +615,9 @@ static int cmd_list(void) {
     for (int i = 0; i < n; i++) {
         const Port *p = &ports[i];
         if (p->label[0]) {
-            out("DEV: %s|%s|%s|%s|%s|%s|%s\n", p->name, p->label,
+            out("DEV: %s|%s|%s|%s|%s|%s|%s|%s\n", p->name, p->label,
                 p->support == SUPPORT_YES ? "supported" : "unsupported",
-                p->why ? p->why : "", i == target ? "target" : "", p->inDFU ? "dfu" : "", p->chip);
+                p->why ? p->why : "", i == target ? "target" : "", p->inDFU ? "dfu" : "", p->chip, p->ecid);
             count++;
         }
         IOObjectRelease(p->svc);
@@ -613,7 +627,7 @@ static int cmd_list(void) {
         return 1;
     }
     for (int k = 0; k < g_nUnmappedDFU; k++)
-        out("DFU: %s\n", g_unmappedDFU[k]);
+        out("DFU: %s|%s\n", g_unmappedDFU[k], g_unmappedECID[k]);
     out("OK: %d\n", count);
     return 0;
 }
