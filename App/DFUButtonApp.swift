@@ -3,6 +3,7 @@ import AppKit
 import CryptoKit
 import IOKit
 import LocalAuthentication
+import Security
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -1493,6 +1494,10 @@ struct ContentView: View {
             .controlSize(.large)
             .disabled(model.phase == .working)
             .frame(width: 260)
+
+            if Jamf.isConfigured, let d = model.selected, !d.ecid.isEmpty || !d.serial.isEmpty {
+                JamfCard(device: d)
+            }
         }
     }
 
@@ -1554,6 +1559,10 @@ struct ContentView: View {
             .controlSize(.large)
             .disabled(model.phase == .working)
             .frame(width: 260)
+
+            if Jamf.isConfigured, let d = model.selected, !d.ecid.isEmpty || !d.serial.isEmpty {
+                JamfCard(device: d)
+            }
         }
     }
 
@@ -2170,6 +2179,441 @@ final class UpdateChecker: ObservableObject {
 
 // MARK: - Settings
 
+// MARK: - Jamf Pro
+
+/// Read-only Jamf Pro lookup for the device in DFU or recovery mode: its name, serial
+/// number, enrollment and Activation Lock status, and a link to its record. Uses an API
+/// client (Jamf Pro 10.49 or later) with the Read Mobile Devices and Read Computers
+/// privileges. Jamf Pro's API doesn't return Activation Lock bypass codes; the record's
+/// page in Jamf Pro shows them.
+enum Jamf {
+    static let serverKey = "JamfServerURL"
+    static let clientKey = "JamfClientID"
+
+    struct Settings: Sendable {
+        let server: URL
+        let clientID: String
+        let secret: String
+    }
+
+    /// The saved settings, or nil when Jamf Pro isn't set up.
+    static var settings: Settings? {
+        let d = UserDefaults.standard
+        guard let s = d.string(forKey: serverKey), let server = normalizedServer(s),
+              let id = d.string(forKey: clientKey), !id.isEmpty,
+              let secret = Keychain.read(account: id), !secret.isEmpty else { return nil }
+        return Settings(server: server, clientID: id, secret: secret)
+    }
+
+    static var isConfigured: Bool {
+        let d = UserDefaults.standard
+        return !(d.string(forKey: serverKey) ?? "").isEmpty && !(d.string(forKey: clientKey) ?? "").isEmpty
+    }
+
+    /// "yourcompany.jamfcloud.com" → https://yourcompany.jamfcloud.com. HTTPS only.
+    static func normalizedServer(_ text: String) -> URL? {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while t.hasSuffix("/") { t.removeLast() }
+        if !t.contains("://") { t = "https://" + t }
+        guard let url = URL(string: t), url.scheme == "https", let host = url.host, !host.isEmpty,
+              url.query == nil, url.user == nil else { return nil }
+        return url
+    }
+
+    /// Apple's UDID for a device with an ECID: "0000CPID-00000ECID" as 8-4 hex, e.g. "00008027-001E303C340A402E".
+    static func udid(chip: String, ecid: String) -> String? {
+        let hex = ecid.lowercased().hasPrefix("0x") ? String(ecid.dropFirst(2)) : ecid
+        guard let c = UInt32(chip, radix: 16), let e = UInt64(hex, radix: 16) else { return nil }
+        return String(format: "%08X-%016llX", c, e)
+    }
+
+    struct Record: Sendable, Equatable {
+        let kind: Kind
+        let id: String
+        let name: String
+        let serial: String
+        let model: String
+        let managed: Bool?
+        let supervised: Bool?
+        let automatedEnrollment: Bool?   // enrolled with Automated Device Enrollment (ADE)
+        let activationLock: Bool?
+        let lastInventory: String
+        let page: URL                    // the record in Jamf Pro (shows the bypass code)
+        enum Kind: Sendable { case mobileDevice, computer }
+    }
+
+    enum Failure: Error, Sendable { case notFound, failed(String) }
+
+    // MARK: Requests
+
+    private struct Token { let value: String; let expires: Date }
+    nonisolated(unsafe) private static var token: Token?
+    private static let tokenLock = NSLock()
+
+    private static func accessToken(_ s: Settings, fresh: Bool = false) async throws -> String {
+        if !fresh, let t = tokenLock.withLock({ token }), t.expires > Date().addingTimeInterval(10) { return t.value }
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "grant_type", value: "client_credentials"),
+                           URLQueryItem(name: "client_id", value: s.clientID),
+                           URLQueryItem(name: "client_secret", value: s.secret)]
+        // Form encoding: URLComponents leaves "+" and "&" alone in values, so escape them.
+        let body = (form.percentEncodedQuery ?? "")
+            .replacingOccurrences(of: "+", with: "%2B")
+        for path in ["api/v1/oauth/token", "api/oauth/token"] {
+            var r = URLRequest(url: s.server.appendingPathComponent(path), timeoutInterval: 20)
+            r.httpMethod = "POST"
+            r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            r.setValue("application/json", forHTTPHeaderField: "Accept")
+            r.httpBody = Data(body.utf8)
+            let (data, response) = try await URLSession.shared.data(for: r)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 404 { continue }   // older servers: /api/oauth/token
+            guard status == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let value = json["access_token"] as? String else {
+                if status == 400 || status == 401 {
+                    throw Failure.failed("Jamf Pro didn't accept the client ID and secret.")
+                }
+                throw Failure.failed("Jamf Pro's sign-in returned HTTP \(status).")
+            }
+            let life = (json["expires_in"] as? NSNumber)?.doubleValue ?? 60
+            tokenLock.withLock { token = Token(value: value, expires: Date().addingTimeInterval(life)) }
+            return value
+        }
+        throw Failure.failed("This server doesn't offer Jamf Pro API clients (Jamf Pro 10.49 or later).")
+    }
+
+    /// GET a Jamf Pro API path (with query) as JSON.
+    private static func get(_ s: Settings, _ pathAndQuery: String) async throws -> [String: Any] {
+        guard let url = URL(string: s.server.absoluteString + "/" + pathAndQuery) else {
+            throw Failure.failed("Couldn't build the Jamf Pro request.")
+        }
+        for attempt in 0..<2 {
+            var r = URLRequest(url: url, timeoutInterval: 30)
+            r.setValue("Bearer \(try await accessToken(s, fresh: attempt > 0))", forHTTPHeaderField: "Authorization")
+            r.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await URLSession.shared.data(for: r)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 && attempt == 0 { continue }   // token expired: get a new one
+            if status == 403 {
+                throw Failure.failed("The Jamf Pro API client needs the Read Mobile Devices and Read Computers privileges.")
+            }
+            guard status == 200, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Failure.failed("Jamf Pro returned HTTP \(status).")
+            }
+            return json
+        }
+        throw Failure.failed("Jamf Pro didn't accept the access token.")
+    }
+
+    private static func rsql(_ field: String, _ value: String) -> String {
+        let f = "\(field)==\"\(value.replacingOccurrences(of: "\"", with: ""))\""
+        return f.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? ""
+    }
+
+    /// Checks the settings by signing in.
+    static func test(_ s: Settings) async -> String? {
+        tokenLock.withLock { token = nil }
+        do { _ = try await accessToken(s); return nil } catch Failure.failed(let why) { return why } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Finds the device: as a mobile device by UDID or serial number, then as a computer
+    /// by serial number or provisioning UDID.
+    static func lookUp(udid: String?, serial: String?) async -> Result<Record, Failure> {
+        guard let s = settings else { return .failure(.failed("Jamf Pro isn't set up. Open Settings → Jamf Pro.")) }
+        do {
+            let sections = "section=GENERAL&section=HARDWARE&section=SECURITY"
+            for (field, value) in [("udid", udid), ("serialNumber", serial)] {
+                guard let value, !value.isEmpty else { continue }
+                let json = try await get(s, "api/v2/mobile-devices/detail?\(sections)&page-size=5&filter=\(rsql(field, value))")
+                if let d = (json["results"] as? [[String: Any]])?.first { return .success(mobileRecord(d, s)) }
+            }
+            if let serial, !serial.isEmpty {
+                let json = try await get(s, "api/v4/computers-inventory?\(sections)&page-size=5&filter=\(rsql("hardware.serialNumber", serial))")
+                if let d = (json["results"] as? [[String: Any]])?.first { return .success(computerRecord(d, s)) }
+            }
+            if let udid, !udid.isEmpty {
+                // A Mac in DFU mode has no serial number to search by, and Jamf Pro can't filter on
+                // the provisioning UDID, so go through the computers' hardware sections.
+                for page in 0..<50 {
+                    let json = try await get(s, "api/v4/computers-inventory?section=HARDWARE&page-size=1000&page=\(page)")
+                    let results = json["results"] as? [[String: Any]] ?? []
+                    if let d = results.first(where: {
+                        (($0["hardware"] as? [String: Any])?["provisioningUdid"] as? String)?.uppercased() == udid
+                    }), let id = d["id"] as? String {
+                        let safe = id.filter { $0.isNumber }
+                        return .success(computerRecord(try await get(s, "api/v4/computers-inventory-detail/\(safe)"), s))
+                    }
+                    if results.count < 1000 { break }
+                }
+            }
+            return .failure(.notFound)
+        } catch Failure.failed(let why) {
+            return .failure(.failed(why))
+        } catch {
+            return .failure(.failed("Couldn't reach Jamf Pro: \(error.localizedDescription)"))
+        }
+    }
+
+    private static func string(_ d: [String: Any]?, _ key: String) -> String {
+        guard let v = d?[key] else { return "" }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    private static func date(_ s: String) -> String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let d = iso.date(from: s) ?? { iso.formatOptions = [.withInternetDateTime]; return iso.date(from: s) }()
+        return d?.formatted(date: .abbreviated, time: .shortened) ?? s
+    }
+
+    private static func page(_ s: Settings, _ file: String, _ id: String) -> URL {
+        var c = URLComponents(url: s.server.appendingPathComponent(file), resolvingAgainstBaseURL: false)!
+        c.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "o", value: "r")]
+        return c.url ?? s.server
+    }
+
+    private static func mobileRecord(_ d: [String: Any], _ s: Settings) -> Record {
+        let g = d["general"] as? [String: Any], h = d["hardware"] as? [String: Any], sec = d["security"] as? [String: Any]
+        let id = string(d, "mobileDeviceId")
+        let prestage = g?["enrollmentMethodPrestage"]
+        let hasPrestage = prestage is [String: Any] && !string(prestage as? [String: Any], "mobileDevicePrestageId").isEmpty
+        return Record(kind: .mobileDevice, id: id, name: string(g, "displayName"), serial: string(h, "serialNumber"),
+                      model: [string(h, "model"), string(h, "modelIdentifier")].filter { !$0.isEmpty }.joined(separator: " · "),
+                      managed: g?["managed"] as? Bool, supervised: g?["supervised"] as? Bool,
+                      automatedEnrollment: prestage == nil ? nil : hasPrestage,
+                      activationLock: sec?["activationLockEnabled"] as? Bool,
+                      lastInventory: date(string(g, "lastInventoryUpdateDate")),
+                      page: page(s, "mobileDevices.html", id))
+    }
+
+    private static func computerRecord(_ d: [String: Any], _ s: Settings) -> Record {
+        let g = d["general"] as? [String: Any], h = d["hardware"] as? [String: Any], sec = d["security"] as? [String: Any]
+        let id = string(d, "id")
+        return Record(kind: .computer, id: id, name: string(g, "name"), serial: string(h, "serialNumber"),
+                      model: [string(h, "model"), string(h, "modelIdentifier")].filter { !$0.isEmpty }.joined(separator: " · "),
+                      managed: (g?["remoteManagement"] as? [String: Any])?["managed"] as? Bool, supervised: g?["supervised"] as? Bool,
+                      automatedEnrollment: g?["enrolledViaAutomatedDeviceEnrollment"] as? Bool,
+                      activationLock: sec?["activationLockEnabled"] as? Bool,
+                      lastInventory: date(string(g, "reportDate")),
+                      page: page(s, "computers.html", id))
+    }
+}
+
+/// The client secret lives in the login keychain, never in preferences.
+enum Keychain {
+    static let service = "io.github.cmoranhbs.DFUButton.JamfPro"
+
+    static func read(account: String) -> String? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account, kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    static func save(_ secret: String, account: String) -> Bool {
+        deleteAll()
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: account, kSecValueData as String: Data(secret.utf8),
+                                kSecAttrLabel as String: "DFU Button: Jamf Pro API client"]
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func deleteAll() {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+        SecItemDelete(q as CFDictionary)
+    }
+}
+
+/// Lookups for the window, kept per device so switching back and forth doesn't repeat them.
+@MainActor
+final class JamfLookup: ObservableObject {
+    static let shared = JamfLookup()
+    enum State: Equatable { case loading, found(Jamf.Record), notFound, failed(String) }
+    @Published private(set) var states: [String: State] = [:]   // by UDID or serial number
+
+    func state(for key: String) -> State? { states[key] }
+
+    func lookUp(key: String, udid: String?, serial: String?, again: Bool = false) async {
+        if !again, let s = states[key], s != .loading { return }
+        states[key] = .loading
+        let result = await Jamf.lookUp(udid: udid, serial: serial)
+        switch result {
+        case .success(let r): states[key] = .found(r)
+        case .failure(.notFound): states[key] = .notFound
+        case .failure(.failed(let why)): states[key] = .failed(why)
+        }
+    }
+
+    func forgetAll() { states = [:] }
+}
+
+/// What Jamf Pro knows about the device in DFU or recovery mode.
+struct JamfCard: View {
+    let device: ConnectedDevice
+    @ObservedObject private var lookup = JamfLookup.shared
+
+    private var udid: String? { Jamf.udid(chip: device.chip, ecid: device.ecid) }
+    private var serial: String? { device.serial.isEmpty ? nil : device.serial }
+    private var key: String { udid ?? serial ?? device.id }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Jamf Pro", systemImage: "building.2")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if case .found(let r) = lookup.state(for: key) {
+                    Link("Open Record", destination: r.page)
+                        .font(.caption)
+                        .help("Open the device's record in Jamf Pro, which also shows its Activation Lock bypass code")
+                }
+                Button { Task { await lookup.lookUp(key: key, udid: udid, serial: serial, again: true) } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .help("Look it up again")
+            }
+            content
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+        .task(id: key) { await lookup.lookUp(key: key, udid: udid, serial: serial) }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch lookup.state(for: key) {
+        case nil, .loading:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Looking it up…").font(.caption).foregroundStyle(.secondary)
+            }
+        case .notFound:
+            Text("Not found in Jamf Pro\(serial == nil ? " by its UDID" : "").")
+                .font(.caption).foregroundStyle(.secondary)
+        case .failed(let why):
+            Text(why).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        case .found(let r):
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
+                row("Name", r.name.isEmpty ? "—" : r.name)
+                if !r.serial.isEmpty { row("Serial", r.serial) }
+                if !r.model.isEmpty { row("Model", r.model) }
+                row("Enrollment", enrollment(r))
+                GridRow {
+                    Text("Activation Lock").foregroundStyle(.secondary)
+                    switch r.activationLock {
+                    case true?: Text("On. The bypass code is in its Jamf Pro record.").foregroundStyle(.orange)
+                    case false?: Text("Off")
+                    case nil: Text("Unknown")
+                    }
+                }
+                if !r.lastInventory.isEmpty { row("Inventory", r.lastInventory) }
+            }
+            .font(.caption)
+            .textSelection(.enabled)
+        }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).lineLimit(2)
+        }
+    }
+
+    private func enrollment(_ r: Jamf.Record) -> String {
+        var parts: [String] = []
+        if let m = r.managed { parts.append(m ? "Managed" : "Not managed") }
+        if r.supervised == true { parts.append("supervised") }
+        if r.automatedEnrollment == true { parts.append("Automated Device Enrollment") }
+        return parts.isEmpty ? "—" : parts.joined(separator: ", ")
+    }
+}
+
+/// Settings → Jamf Pro.
+struct JamfSettingsView: View {
+    @MainActor final class Form: ObservableObject {
+        @Published var server = UserDefaults.standard.string(forKey: Jamf.serverKey) ?? ""
+        @Published var clientID = UserDefaults.standard.string(forKey: Jamf.clientKey) ?? ""
+        @Published var secret = ""
+        @Published var hasSecret = Jamf.isConfigured
+        @Published var status: String?
+        @Published var ok = false
+        @Published var testing = false
+
+        func save() {
+            guard let url = Jamf.normalizedServer(server) else {
+                status = "Enter the server's address, such as yourcompany.jamfcloud.com (HTTPS only)."
+                ok = false
+                return
+            }
+            let id = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { status = "Enter the API client's ID."; ok = false; return }
+            server = url.absoluteString
+            UserDefaults.standard.set(server, forKey: Jamf.serverKey)
+            UserDefaults.standard.set(id, forKey: Jamf.clientKey)
+            if !secret.isEmpty {
+                guard Keychain.save(secret, account: id) else { status = "Couldn't save the secret in the keychain."; ok = false; return }
+                secret = ""
+            }
+            hasSecret = Keychain.read(account: id) != nil
+            JamfLookup.shared.forgetAll()
+            guard let s = Jamf.settings else { status = "Enter the API client's secret."; ok = false; return }
+            testing = true
+            status = "Signing in…"
+            Task {
+                let why = await Jamf.test(s)
+                testing = false
+                ok = why == nil
+                status = why ?? "Signed in to Jamf Pro."
+            }
+        }
+
+        func remove() {
+            Keychain.deleteAll()
+            UserDefaults.standard.removeObject(forKey: Jamf.serverKey)
+            UserDefaults.standard.removeObject(forKey: Jamf.clientKey)
+            server = ""; clientID = ""; secret = ""; hasSecret = false
+            status = nil
+            JamfLookup.shared.forgetAll()
+        }
+    }
+    @StateObject private var form = Form()
+
+    var body: some View {
+        SwiftUI.Form {
+            TextField("Server", text: $form.server, prompt: Text("yourcompany.jamfcloud.com"))
+            TextField("Client ID", text: $form.clientID)
+            SecureField("Client secret", text: $form.secret,
+                        prompt: Text(form.hasSecret ? "Saved in the keychain" : "Required"))
+            HStack {
+                Button("Save and Test", action: form.save).disabled(form.testing)
+                if form.hasSecret || !form.server.isEmpty { Button("Remove", action: form.remove) }
+                Spacer()
+            }
+            if let status = form.status {
+                Text(status).font(.caption).foregroundStyle(form.ok ? Color.green : form.testing ? .secondary : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Shows what Jamf Pro knows about a device in DFU or recovery mode: its name, serial number, enrollment and Activation Lock status, with a link to its record (which shows the bypass code). Read-only. Create an API client in Jamf Pro (Settings → API roles and clients) with the Read Mobile Devices and Read Computers privileges. The secret is kept in your keychain.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(20)
+    }
+}
+
 struct SettingsView: View {
     @AppStorage(UpdateChecker.autoKey) private var autoUpdates = true
 
@@ -2184,6 +2628,9 @@ struct SettingsView: View {
             }
             .padding(20)
             .tabItem { Label("General", systemImage: "gearshape") }
+
+            JamfSettingsView()
+                .tabItem { Label("Jamf Pro", systemImage: "building.2") }
         }
         .frame(width: 460)
     }
