@@ -9,7 +9,7 @@ set -euo pipefail
 cd "${0:A:h}"
 
 BUNDLE_ID="${BUNDLE_ID:-local.dfubutton}"
-VERSION="${VERSION:-1.4.1}"
+VERSION="${VERSION:-1.5}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"   # "-" = ad-hoc
 SIGN_FLAGS=(--force --options runtime -s "$SIGN_IDENTITY")
 [[ "$SIGN_IDENTITY" != "-" ]] && SIGN_FLAGS+=(--timestamp)   # required for notarization
