@@ -11,7 +11,7 @@ One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU m
 
 ## Install
 
-Download the notarized DMG for the latest version, **1.4.1**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
+Download the notarized DMG for the latest version, **1.5**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
 
 On first launch, a **setup checklist** shows anything that still needs your attention, such as approving the helper or installing Apple Configurator, with a button to fix each one. Reopen it any time from **Help → Setup Checklist**.
 
@@ -25,17 +25,51 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
 3. Once the device is in DFU mode, the DFU panel (right) offers:
    - **Open Apple Configurator**
    - **Exit DFU and Restart**. Only that device is restarted.
-   - **Erase and Restore…**. This needs Apple Configurator. It wipes the device and installs either the latest OS from Apple or an IPSW file you choose, after a 10-second countdown you can stop and a Touch ID check. Progress shows in the window, and **Help → Show Restore Log** opens the full output.
+   - **Erase and Restore…**. This needs Apple Configurator. It wipes the device and installs a fresh OS, after a 10-second countdown you can stop and a Touch ID check. For the software, choose one of these:
+     - the latest signed release, which DFU Button downloads from Apple itself. It resumes if the connection drops, reconnects if it's slow, and checks the checksum before anything is erased.
+     - the latest release, downloaded by Apple Configurator.
+     - an IPSW file you choose.
+
+     Progress shows in the window, you get a notification when it's done, and **Help → Show Restore Log** opens the full output.
+
+A device that's in **recovery mode** gets its own panel, with **Restart**, **DFU Mode** and **Erase and Restore…**.
+
+<p align="center">
+  <img src="docs/recovery-panel.png" width="300" alt="Recovery panel: Open Apple Configurator, Restart, DFU Mode, Erase and Restore">
+  <img src="docs/download-progress.png" width="300" alt="DFU Button downloading the signed iPadOS release before the restore">
+</p>
+
+### Jamf Pro
+
+If you use Jamf Pro, add a read-only API client in **DFU Button → Settings → Jamf Pro**. For a device in DFU or recovery mode, the window then shows its name in Jamf Pro, serial number, model, enrollment and Activation Lock status, with a link to its record. The record shows the bypass code, which Jamf's API doesn't return. The client secret is kept in your keychain. See [Jamf Pro](https://github.com/cmoranhbs/DFU-Button/wiki/Jamf-Pro) in the wiki.
+
+<p align="center"><img src="docs/jamf-card.png" width="300" alt="DFU panel with the Jamf Pro card: name, serial, enrollment, Activation Lock"></p>
+
+### Updates
+
+DFU Button checks GitHub once a day for a new release and shows a banner when there is one. Turn this off in **Settings → General**, or check by hand with **DFU Button → Check for Updates…**.
 
 ## Uninstall
 
 First choose **DFU Button → Remove Privileged Helper…** from the menu bar. Then paste this into Terminal:
 
 ```bash
-osascript -e 'quit app "DFU Button"' 2>/dev/null; sudo launchctl bootout system/io.github.cmoranhbs.DFUButton.daemon 2>/dev/null; sudo rm -rf "/Applications/DFU Button.app"; defaults delete io.github.cmoranhbs.DFUButton 2>/dev/null; rm -rf ~/Library/Logs/"DFU Button"; echo "DFU Button removed."
+osascript -e 'quit app "DFU Button"' 2>/dev/null; sudo launchctl bootout system/io.github.cmoranhbs.DFUButton.daemon 2>/dev/null; sudo rm -rf "/Applications/DFU Button.app"; defaults delete io.github.cmoranhbs.DFUButton 2>/dev/null; rm -rf ~/Library/Logs/"DFU Button" ~/Downloads/"DFU Button"; security delete-generic-password -s io.github.cmoranhbs.DFUButton.JamfPro >/dev/null 2>&1; echo "DFU Button removed."
 ```
 
-The command quits the app, unloads the helper, permanently deletes the app, and removes its preferences and restore logs. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
+The command does the following:
+- quits the app and unloads the helper;
+- permanently deletes the app;
+- removes its preferences, restore logs and downloaded IPSW files, and the Jamf Pro secret from your keychain. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
+
+## Network use
+
+DFU Button only connects to the internet for these features:
+- **The update check:** GitHub's releases API, once a day, and only if it's turned on.
+- **Erase and Restore, when DFU Button downloads the software:** ipsw.me, for the list of signed releases, and Apple's servers, for the file itself.
+- **The Jamf Pro lookup:** your own Jamf Pro server, if you've set it up.
+
+Entering and leaving DFU mode works offline.
 
 ## How it works
 
@@ -55,7 +89,7 @@ The hardware work runs in a small root helper registered with `SMAppService`:
 That makes an ad-hoc build. It asks for an admin password instead of using the helper.
 
 ```bash
-VERSION=1.4 ./release.sh
+VERSION=1.5 ./release.sh
 ```
 
 That makes a signed, notarized DMG with a **Licenses** folder; the app also carries both licenses in `Contents/Resources`. It needs a Developer ID Application certificate and a `notarytool` keychain profile named `DFUButton`.

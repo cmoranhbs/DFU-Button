@@ -2504,7 +2504,7 @@ struct JamfCard: View {
         case .failed(let why):
             Text(why).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         case .found(let r):
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 2) {
                 row("Name", r.name.isEmpty ? "—" : r.name)
                 if !r.serial.isEmpty { row("Serial", r.serial) }
                 if !r.model.isEmpty { row("Model", r.model) }
