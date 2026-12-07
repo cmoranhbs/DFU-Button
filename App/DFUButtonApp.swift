@@ -281,16 +281,20 @@ struct ConnectedDevice: Identifiable, Equatable {
     let reason: String      // why not, when unsupported
     let isTarget: Bool      // the helper's default DFU target
     let inDFU: Bool         // in DFU mode right now
-    let chip: String        // its chip ID while in DFU, e.g. "8103"
-    let ecid: String        // its ECID (hex) while in DFU, for Apple Configurator
+    var inRecovery = false  // in recovery mode right now
+    let chip: String        // its chip ID while in DFU or recovery, e.g. "8103"
+    let ecid: String        // its ECID (hex) while in DFU or recovery, for Apple Configurator
+    var serial = ""         // its serial number, when recovery mode reports it
     var id: String { port.isEmpty ? "dfu:\(chip)" : port }
+    /// In DFU or recovery mode: it can be restored or restarted, but not sent into DFU from the button.
+    var inRestoreMode: Bool { inDFU || inRecovery }
     var linked: Bool { !port.isEmpty }
     /// "USB-C 2" from "Port-USB-C@2".
     var portLabel: String {
         port.replacingOccurrences(of: "Port-", with: "").replacingOccurrences(of: "@", with: " ")
     }
 
-    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target|dfu|<chip>|<ecid>`
+    /// Parses `DEV: <port>|<name>|supported|unsupported|<reason>|target|dfu|recovery|<chip>|<ecid>[|<serial>]`
     /// and `DFU: <chip>|<ecid>` (a DFU device that couldn't be linked to a port).
     static func parse(_ output: String) -> [ConnectedDevice] {
         output.split(whereSeparator: \.isNewline).compactMap { line in
@@ -301,11 +305,12 @@ struct ConnectedDevice: Identifiable, Equatable {
                                        inDFU: true, chip: f[0], ecid: f.count > 1 ? f[1] : "")
             }
             guard line.hasPrefix("DEV: ") else { return nil }
-            let f = line.dropFirst(5).split(separator: "|", maxSplits: 7, omittingEmptySubsequences: false)
+            let f = line.dropFirst(5).split(separator: "|", maxSplits: 8, omittingEmptySubsequences: false)
                 .map(String.init)
-            guard f.count == 8 else { return nil }
+            guard f.count == 8 || f.count == 9 else { return nil }
             return ConnectedDevice(port: f[0], name: f[1], supported: f[2] == "supported", reason: f[3],
-                                   isTarget: f[4] == "target", inDFU: f[5] == "dfu", chip: f[6], ecid: f[7])
+                                   isTarget: f[4] == "target", inDFU: f[5] == "dfu", inRecovery: f[5] == "recovery",
+                                   chip: f[6], ecid: f[7], serial: f.count == 9 ? f[8] : "")
         }
     }
 }
@@ -365,6 +370,9 @@ final class Model: ObservableObject {
     /// `open "DFU Button.app" --args -PreviewDFUPanel YES` shows the DFU panel (for screenshots).
     var previewDFU: Bool { UserDefaults.standard.bool(forKey: "PreviewDFUPanel") }
     var selectedInDFU: Bool { selected.map { $0.inDFU || previewDFU } ?? false }
+    /// `-PreviewRecoveryPanel YES` shows the recovery panel (for screenshots).
+    var previewRecovery: Bool { UserDefaults.standard.bool(forKey: "PreviewRecoveryPanel") }
+    var selectedInRecovery: Bool { selected.map { $0.inRecovery || previewRecovery } ?? false }
     var kind: DeviceKind { DeviceKind.identify(selected.map(displayName)) ?? .mac }
 
     init() {
@@ -391,21 +399,21 @@ final class Model: ObservableObject {
     /// Exit DFU only goes where it's unambiguous: the DFU device is linked to its port,
     /// or it's the only Apple device connected.
     var canExitDFU: Bool {
-        guard let s = selected, s.inDFU || previewDFU else { return false }
+        guard let s = selected, s.inRestoreMode || previewDFU || previewRecovery else { return false }
         if s.linked { return true }
         return devices.filter { $0.linked && $0.supported }.count <= 1 && devices.filter { !$0.linked }.count == 1
     }
 
-    /// Erase and Restore is offered for a device in DFU whose ECID is known, when
-    /// Apple Configurator is installed.
+    /// Erase and Restore is offered for a device in DFU or recovery whose ECID is known,
+    /// when Apple Configurator is installed.
     var canOfferRestore: Bool {
-        guard let s = selected, s.inDFU, !s.ecid.isEmpty else { return false }
+        guard let s = selected, s.inRestoreMode, !s.ecid.isEmpty else { return false }
         return Configurator.cfgutilURL != nil
     }
 
     /// Checks that Apple Configurator sees exactly this device, then asks for confirmation.
     func prepareRestore() {
-        guard let s = selected, s.inDFU, !s.ecid.isEmpty, restoreJob == nil else { return }
+        guard let s = selected, s.inRestoreMode, !s.ecid.isEmpty, restoreJob == nil else { return }
         let name = shortName(s), port = s.linked ? s.portLabel : "an unknown port"
         phase = .working
         message = "Checking with Apple Configurator…"
@@ -511,7 +519,7 @@ final class Model: ObservableObject {
         let ids = Set(selectable.map(\.id))
         if let c = userChoice, !ids.contains(c) { userChoice = nil }
         let id = userChoice
-            ?? found.first(where: { $0.inDFU && $0.linked })?.id
+            ?? found.first(where: { $0.inRestoreMode && $0.linked })?.id
             ?? found.first(where: { !$0.linked })?.id
             ?? found.first(where: \.isTarget)?.id
             ?? selectable.first?.id
@@ -519,16 +527,18 @@ final class Model: ObservableObject {
 
         // The selected device changed, or entered or left DFU: drop the stale result.
         let after = selected
-        if before?.id != after?.id || before?.inDFU != after?.inDFU, phase == .success {
+        if before?.id != after?.id || before?.inDFU != after?.inDFU || before?.inRecovery != after?.inRecovery,
+           phase == .success {
             phase = .idle
         }
     }
 
     func enterDFU() {
-        guard let s = selected, s.linked, !s.inDFU else { return }
+        guard let s = selected, s.linked, !s.inDFU else { return }   // from normal or recovery mode
         runPrivileged("dfu", port: s.port, name: shortName(s), progress: "Sending DFU request…")
     }
 
+    /// Restarts a device in DFU or recovery mode (the USB-PD reboot message).
     func exitDFU() {
         guard let s = selected, canExitDFU else { return }
         runPrivileged("reboot", port: s.linked ? s.port : nil, name: shortName(s),
@@ -560,7 +570,8 @@ final class Model: ObservableObject {
             return
         }
 
-        let reason = command == "dfu" ? "restart the \(name) in DFU mode" : "restart the \(name) out of DFU mode"
+        let leaving = selected?.inRecovery == true ? "recovery" : "DFU"
+        let reason = command == "dfu" ? "restart the \(name) in DFU mode" : "restart the \(name) out of \(leaving) mode"
         phase = .working
         message = progress
         Task {
@@ -927,6 +938,8 @@ struct ContentView: View {
                 restorePanel(job)
             } else if model.selectedInDFU {
                 dfuPanel
+            } else if model.selectedInRecovery {
+                recoveryPanel
             } else {
                 dfuButton
             }
@@ -1047,6 +1060,8 @@ struct ContentView: View {
                 tag("Which one?", .orange)
             } else if d.inDFU || (isSelected && model.previewDFU) {
                 tag("In DFU mode", .green)
+            } else if d.inRecovery || (isSelected && model.previewRecovery) {
+                tag("Recovery mode", .orange)
             } else if highlight {
                 tag("DFU target", .accentColor)
             }
@@ -1069,12 +1084,13 @@ struct ContentView: View {
         if !d.supported { return "circle.slash" }
         if d.inDFU && !d.linked { return "questionmark.circle" }
         if d.inDFU { return "checkmark.circle.fill" }
+        if d.inRecovery { return "lifepreserver" }
         if !choosable { return "circle.fill" }
         return isSelected ? "largecircle.fill.circle" : "circle"
     }
 
     private func rowIconColor(_ d: ConnectedDevice, isSelected: Bool, choosable: Bool) -> Color {
-        if !d.supported || (d.inDFU && !d.linked) { return .orange }
+        if !d.supported || (d.inDFU && !d.linked) || d.inRecovery { return .orange }
         if d.inDFU || !choosable { return .green }
         return isSelected ? .accentColor : .secondary
     }
@@ -1083,6 +1099,9 @@ struct ContentView: View {
         if !d.supported { return "Not supported: \(d.reason)." }
         if d.inDFU && !d.linked { return "A device is in DFU mode, but DFU Button can't tell which port it's on." }
         if d.inDFU { return "In DFU mode" + (d.chip.isEmpty ? "." : " (chip \(d.chip)).") }
+        if d.inRecovery {
+            return "In recovery mode" + (d.serial.isEmpty ? "." : " (serial number \(d.serial)).")
+        }
         return choosable ? "Click to choose this device." : "The DFU button restarts this device in DFU mode."
     }
 
@@ -1161,6 +1180,67 @@ struct ContentView: View {
                 }
                 .disabled(!model.canExitDFU)
                 .help(model.canExitDFU ? "Restart it normally" : "Unplug the other devices first")
+
+                if model.canOfferRestore {
+                    Button(role: .destructive, action: model.prepareRestore) {
+                        Label("Erase and Restore…", systemImage: "exclamationmark.arrow.circlepath")
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .help("Erase everything on it and install the latest software, using Apple Configurator")
+                }
+            }
+            .controlSize(.large)
+            .disabled(model.phase == .working)
+            .frame(width: 260)
+        }
+    }
+
+    // The selected device is in recovery mode: restart it, take it on to DFU, or restore it.
+    private var recoveryPanel: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(Color.orange.gradient)
+                    .shadow(color: .orange.opacity(0.4), radius: 14, y: 6)
+                if model.phase == .working {
+                    ProgressView().controlSize(.large).tint(.white)
+                } else {
+                    VStack(spacing: 4) {
+                        Image(systemName: "lifepreserver")
+                            .font(.system(size: 32, weight: .bold))
+                        Text("RECOVERY")
+                            .font(.system(size: 19, weight: .heavy, design: .rounded))
+                    }
+                    .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 130, height: 130)
+
+            VStack(spacing: 8) {
+                Button(action: Configurator.open) {
+                    Label(Configurator.appURL == nil ? "Get Apple Configurator" : "Open Apple Configurator",
+                          systemImage: "arrow.up.forward.app")
+                        .frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut(.defaultAction)
+
+                HStack(spacing: 8) {
+                    Button(action: model.exitDFU) {
+                        Label("Restart", systemImage: "arrow.clockwise.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!model.canExitDFU)
+                    .help(model.canExitDFU ? "Restart it. If its software is damaged, it may come back in recovery mode."
+                                           : "Unplug the other devices first")
+
+                    Button(action: model.enterDFU) {
+                        Label("DFU Mode", systemImage: "power.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!(model.selected?.linked ?? false))
+                    .help("Restart it in DFU mode")
+                }
 
                 if model.canOfferRestore {
                     Button(role: .destructive, action: model.prepareRestore) {
@@ -1270,6 +1350,13 @@ struct ContentView: View {
 
     private var detailText: String {
         if model.phase != .idle { return model.message }
+        if model.selectedInRecovery && !model.selectedInDFU {
+            if !model.canExitDFU {
+                return "Unplug the devices you're not working on, so DFU Button knows which one to restart."
+            }
+            return "The \(model.shortName(model.selected)) is in recovery mode. Restart it, put it in DFU mode, " +
+                "or erase and restore it."
+        }
         if model.selectedInDFU {
             if !model.canExitDFU {
                 return "Unplug the devices you're not working on, so DFU Button knows which one to restart."

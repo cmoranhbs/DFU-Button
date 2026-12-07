@@ -217,6 +217,8 @@ typedef struct {
     bool inDFU;           /* an "Apple Mobile Device (DFU Mode)" (05AC:1227) is on this port */
     char chip[16];        /* its CPID, e.g. "8103" */
     char ecid[24];        /* its ECID as hex, e.g. "1A2B3C4D5E6F", for Apple Configurator */
+    bool inRecovery;      /* an Apple device in recovery mode (USB 05AC:1280-1283) is on this port */
+    char serial[32];      /* its serial number, when the recovery USB serial string carries one */
     char label[80];       /* best name for the device on this port, "" if nothing is connected */
     Support support;      /* can DFU Button put it into DFU mode? */
     const char *why;      /* short reason when support == SUPPORT_NO */
@@ -327,7 +329,7 @@ static void classify_port(Port *p) {
         snprintf(p->label, sizeof p->label, "%s%s%s",
                  (p->tbVendor[0] && strcasecmp(p->tbVendor, "Apple") != 0) ? p->tbVendor : "",
                  (p->tbVendor[0] && strcasecmp(p->tbVendor, "Apple") != 0) ? " " : "", p->tbModel);
-    else if (p->appleVDM || p->pdVendor == 0x05AC || p->inDFU)
+    else if (p->appleVDM || p->pdVendor == 0x05AC || p->inDFU || p->inRecovery)
         snprintf(p->label, sizeof p->label, "Apple device");
     else if (p->pdVendor > 0)
         snprintf(p->label, sizeof p->label, "USB-C device");
@@ -340,8 +342,8 @@ static void classify_port(Port *p) {
     p->why = NULL;
     if (!p->label[0] || p->isMagSafe) {
         p->support = SUPPORT_UNKNOWN;
-    } else if (p->inDFU) {
-        p->support = SUPPORT_YES;   /* it's in DFU, so it's a DFU-capable device */
+    } else if (p->inDFU || p->inRecovery) {
+        p->support = SUPPORT_YES;   /* in DFU or recovery, so it's a DFU-capable device */
     } else if (!p->appleVDM) {
         p->support = SUPPORT_NO;
         p->why = "not an Apple Mac or iPad";
@@ -377,7 +379,9 @@ static void attach_usb(Port *ports, int n) {
             IOObjectRelease(d);
             continue;
         }
-        bool dfu = int_prop(d, CFSTR("idProduct"), -1) == 0x1227;
+        int32_t pid = int_prop(d, CFSTR("idProduct"), -1);
+        bool dfu = pid == 0x1227;                       /* "Apple Mobile Device (DFU Mode)" */
+        bool recovery = pid >= 0x1280 && pid <= 0x1283; /* "Apple Mobile Device (Recovery Mode)" */
 
         /* Walk up to the controller port entry that names our USB-C port. */
         char usbPort[sizeof(io_string_t)] = "";
@@ -406,8 +410,8 @@ static void attach_usb(Port *ports, int n) {
             if (ports[i].ifacePath[0] && strcmp(ports[i].ifacePath, usbPort) == 0)
                 p = &ports[i];
 
-        if (dfu) {
-            char serial[256], chip[16] = "", ecid[24] = "";
+        if (dfu || recovery) {
+            char serial[256], chip[16] = "", ecid[24] = "", srnm[32] = "";
             CFTypeRef sv = IORegistryEntryCreateCFProperty(d, CFSTR("kUSBSerialNumberString"), kCFAllocatorDefault, 0);
             cf_string(sv, serial, sizeof serial);
             if (sv)
@@ -425,11 +429,19 @@ static void attach_usb(Port *ports, int n) {
             } else {
                 ecid[0] = 0;
             }
+            /* Recovery mode also carries the serial number: "SRNM:[C02XXXXXXXXX]". */
+            const char *sn = strstr(serial, "SRNM:[");
+            if (sn && sscanf(sn + 6, "%31[0-9A-Za-z]", srnm) != 1)
+                srnm[0] = 0;
             if (p) {
-                p->inDFU = true;
+                if (dfu)
+                    p->inDFU = true;
+                else
+                    p->inRecovery = true;
                 snprintf(p->chip, sizeof p->chip, "%s", chip);
                 snprintf(p->ecid, sizeof p->ecid, "%s", ecid);
-            } else if (g_nUnmappedDFU < 4) {
+                snprintf(p->serial, sizeof p->serial, "%s", srnm);
+            } else if (dfu && g_nUnmappedDFU < 4) {
                 snprintf(g_unmappedECID[g_nUnmappedDFU], sizeof g_unmappedECID[0], "%s", ecid);
                 snprintf(g_unmappedDFU[g_nUnmappedDFU++], sizeof g_unmappedDFU[0], "%s", chip);
             }
@@ -602,7 +614,7 @@ static int cmd_detect(void) {
 }
 
 /* Read-only, works without root: every device on a USB-C port, one line each:
- *   DEV: <port>|<label>|supported|unsupported|<reason>|target|dfu|<chip>|<ecid>
+ *   DEV: <port>|<label>|supported|unsupported|<reason>|target|dfu|recovery|<chip>|<ecid>|<serial>
  * "target" marks the device `dfu` would use by default, "dfu" a device that is
  * in DFU mode (with its chip ID). A DFU device that can't be linked to a port
  * is reported as "DFU: <chip>|<ecid>". Ends with "OK: <count>". */
@@ -615,9 +627,10 @@ static int cmd_list(void) {
     for (int i = 0; i < n; i++) {
         const Port *p = &ports[i];
         if (p->label[0]) {
-            out("DEV: %s|%s|%s|%s|%s|%s|%s|%s\n", p->name, p->label,
+            out("DEV: %s|%s|%s|%s|%s|%s|%s|%s|%s\n", p->name, p->label,
                 p->support == SUPPORT_YES ? "supported" : "unsupported",
-                p->why ? p->why : "", i == target ? "target" : "", p->inDFU ? "dfu" : "", p->chip, p->ecid);
+                p->why ? p->why : "", i == target ? "target" : "",
+                p->inDFU ? "dfu" : p->inRecovery ? "recovery" : "", p->chip, p->ecid, p->serial);
             count++;
         }
         IOObjectRelease(p->svc);
@@ -688,7 +701,7 @@ static int choose_port(Port *ports, int n, const char *want, bool isReboot, bool
                 out("ERR: %s on %s is already in DFU mode.\n", p->label, p->name);
                 return -1;
             }
-            if (isReboot && !p->appleVDM && !p->inDFU) {
+            if (isReboot && !p->appleVDM && !p->inDFU && !p->inRecovery) {
                 out("ERR: %s on %s isn't an Apple device that can be restarted this way.\n", p->label, p->name);
                 return -1;
             }
@@ -715,11 +728,11 @@ static int choose_port(Port *ports, int n, const char *want, bool isReboot, bool
     for (int i = 0; i < n; i++) {
         if (ports[i].isMagSafe)
             continue;
-        if (ports[i].inDFU) {
+        if (ports[i].inDFU || ports[i].inRecovery) {
             inDFU = i;
             nDFU++;
         }
-        if (ports[i].appleVDM || ports[i].inDFU) {
+        if (ports[i].appleVDM || ports[i].inDFU || ports[i].inRecovery) {
             apple = i;
             nApple++;
         }
