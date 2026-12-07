@@ -5,6 +5,7 @@ import LocalAuthentication
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 import XPC
 
 @main
@@ -432,6 +433,7 @@ final class Model: ObservableObject {
                 self.message = auth.message
                 return
             }
+            Notifier.requestPermission()   // asked once, the first time you restore
             let log = RestoreLog(header: """
                 DFU Button restore log
                 Started:  \(Date().formatted(date: .abbreviated, time: .standard))
@@ -454,6 +456,8 @@ final class Model: ObservableObject {
             self.restoreJob?.done = true
             self.restoreJob?.ok = result.ok
             self.restoreJob?.status = result.message
+            Notifier.post(title: result.ok ? "The \(r.name) is restored" : "The \(r.name)'s restore didn't finish",
+                          body: result.message)
         }
     }
 
@@ -794,6 +798,22 @@ final class ProgressReader: @unchecked Sendable {
             for v in a { if let found = find(key, in: v) { return found } }
         }
         return nil
+    }
+}
+
+/// macOS notifications for long-running work (a restore takes 7 to 15 minutes).
+enum Notifier {
+    static func requestPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    static func post(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 }
 
