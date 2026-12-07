@@ -21,6 +21,7 @@ struct DFUButtonApp: App {
         .windowResizability(.contentSize)
         .commands {
             CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { UpdateChecker.shared.check(manual: true) }
                 if PrivilegedDaemon.available {
                     Button("Remove Privileged Helper…") { PrivilegedDaemon.uninstallWithConfirmation() }
                 }
@@ -33,6 +34,10 @@ struct DFUButtonApp: App {
                 Divider()
                 Button("Setup Checklist…") { NotificationCenter.default.post(name: .showSetup, object: nil) }
             }
+        }
+
+        Settings {
+            SettingsView()
         }
     }
 }
@@ -907,10 +912,15 @@ private let studioDisplayArticle = URL(string: "https://support.apple.com/displa
 struct ContentView: View {
     @StateObject private var model = Model()
     @StateObject private var setup = Setup()
+    @ObservedObject private var updates = UpdateChecker.shared
     private var kind: DeviceKind { model.kind }
 
     var body: some View {
         VStack(spacing: 16) {
+            if let update = updates.available, !updates.dismissed {
+                updateBanner(update)
+            }
+
             deviceList
 
             if let job = model.restoreJob {
@@ -958,7 +968,10 @@ struct ContentView: View {
             // A second sheet needs its own anchor view.
             Color.clear.sheet(isPresented: $setup.showing) { SetupView(setup: setup) }
         )
-        .onAppear { setup.showIfNeeded() }
+        .onAppear {
+            setup.showIfNeeded()
+            UpdateChecker.shared.checkIfDue()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .showSetup)) { _ in setup.show() }
         .sheet(item: $model.restoreRequest) { request in
             RestoreConfirmation(request: request,
@@ -969,6 +982,26 @@ struct ContentView: View {
                                     model.startRestore(r)
                                 })
         }
+    }
+
+    // MARK: Update banner
+
+    private func updateBanner(_ u: UpdateChecker.Release) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+            Text("DFU Button \(u.version) is available.")
+                .font(.callout)
+            Spacer(minLength: 4)
+            Button("View Release") { NSWorkspace.shared.open(u.page) }
+                .controlSize(.small)
+            Button { updates.dismissed = true } label: { Image(systemName: "xmark") }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("Hide until the next launch")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
     }
 
     // MARK: Devices
@@ -1625,5 +1658,108 @@ struct SetupView: View {
         case .optional: .secondary
         case .info: .blue
         }
+    }
+}
+
+// MARK: - Updates
+
+/// Checks GitHub for a newer release: automatically at most once a day (if enabled in
+/// Settings), or on demand from DFU Button → Check for Updates…. The only data sent is
+/// an ordinary HTTPS request to api.github.com.
+@MainActor
+final class UpdateChecker: ObservableObject {
+    static let shared = UpdateChecker()
+    static let autoKey = "CheckForUpdatesAutomatically"
+    private static let lastKey = "LastUpdateCheck"
+    private static let api = URL(string: "https://api.github.com/repos/cmoranhbs/DFU-Button/releases/latest")!
+
+    struct Release {
+        let version: String
+        let page: URL
+    }
+
+    @Published private(set) var available: Release?
+    @Published var dismissed = false
+
+    var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
+
+    init() {
+        UserDefaults.standard.register(defaults: [Self.autoKey: true])
+    }
+
+    func checkIfDue() {
+        guard UserDefaults.standard.bool(forKey: Self.autoKey) else { return }
+        let last = UserDefaults.standard.double(forKey: Self.lastKey)
+        if Date().timeIntervalSince1970 - last > 24 * 3600 { check(manual: false) }
+    }
+
+    func check(manual: Bool) {
+        var request = URLRequest(url: Self.api, timeoutInterval: 20)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("DFU-Button/\(current)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let release: Release? = {
+                guard error == nil, (response as? HTTPURLResponse)?.statusCode == 200, let data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = json["tag_name"] as? String,
+                      let page = (json["html_url"] as? String).flatMap(URL.init(string:)) else { return nil }
+                let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+                return Release(version: version, page: page)
+            }()
+            Task { @MainActor in self.finish(release, manual: manual, failed: release == nil) }
+        }.resume()
+    }
+
+    private func finish(_ release: Release?, manual: Bool, failed: Bool) {
+        if !failed { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastKey) }
+        if let release, Self.isNewer(release.version, than: current) {
+            available = release
+            dismissed = false
+            if manual {
+                let alert = NSAlert()
+                alert.messageText = "DFU Button \(release.version) is available"
+                alert.informativeText = "You have \(current)."
+                alert.addButton(withTitle: "View Release")
+                alert.addButton(withTitle: "Later")
+                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(release.page) }
+            }
+        } else if manual {
+            let alert = NSAlert()
+            alert.messageText = failed ? "Couldn't check for updates" : "DFU Button is up to date"
+            alert.informativeText = failed ? "GitHub couldn't be reached. Check your internet connection and try again."
+                                           : "You have the latest version, \(current)."
+            alert.runModal()
+        }
+    }
+
+    /// Compares dotted versions numerically: "1.10" is newer than "1.9".
+    nonisolated static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsView: View {
+    @AppStorage(UpdateChecker.autoKey) private var autoUpdates = true
+
+    var body: some View {
+        TabView {
+            Form {
+                Toggle("Check for updates automatically", isOn: $autoUpdates)
+                Text("Once a day, DFU Button asks GitHub whether a newer version has been released.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Check Now") { UpdateChecker.shared.check(manual: true) }
+            }
+            .padding(20)
+            .tabItem { Label("General", systemImage: "gearshape") }
+        }
+        .frame(width: 460)
     }
 }
