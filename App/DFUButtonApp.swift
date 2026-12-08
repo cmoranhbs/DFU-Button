@@ -336,7 +336,8 @@ final class Model: ObservableObject {
         let ecid: String     // as Apple Configurator lists it, e.g. "0x1A2B3C4D5E6F"
         let model: String    // e.g. "iPad8,11"
         var ipsw: URL? = nil // a local IPSW file to install instead of downloading the latest
-        var latest: Firmware.Release? = nil   // the newest signed release, when it could be looked up
+        var releases: [Firmware.Release] = [] // releases Apple signs for the model, newest first
+        var latest: Firmware.Release? { releases.first }
         var download: Firmware.Release? = nil // chosen: DFU Button downloads this release first
         var system: String {
             model.hasPrefix("iPad") ? "iPadOS" : model.hasPrefix("Mac") ? "macOS"
@@ -441,10 +442,10 @@ final class Model: ObservableObject {
                 self.phase = .working
                 self.message = "Looking up the latest software…"
                 Task {
-                    let latest = await Firmware.latest(model: d.model)
+                    let releases = await Firmware.signed(model: d.model)
                     self.phase = .idle
                     self.restoreRequest = RestoreRequest(name: name, port: port, chip: s.chip, ecid: d.ecid,
-                                                         model: d.model, latest: latest)
+                                                         model: d.model, releases: releases)
                 }
             }
         }
@@ -914,7 +915,7 @@ enum Notifier {
 /// downloaded, and a restore only accepts software Apple has signed for the device, so
 /// the checksum is a check for damage in transit, not the root of trust.
 enum Firmware {
-    struct Release: Sendable, Equatable {
+    struct Release: Sendable, Hashable {
         let model: String       // "iPad8,11"
         let version: String     // "27.2.1"
         let build: String       // "24B156"
@@ -926,23 +927,26 @@ enum Firmware {
         var partial: URL { Firmware.folder.appendingPathComponent(fileName + ".download") }
         /// Already downloaded and checked (its checksum is checked again before each restore).
         var isDownloaded: Bool { Firmware.fileSize(file) == size }
+        var major: String { String(version.split(separator: ".").first ?? "") }
     }
 
     static var folder: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/DFU Button", isDirectory: true)
     }
 
-    /// The newest release Apple is signing for `model`, or nil (offline, unknown model, …).
-    static func latest(model: String) async -> Release? {
+    /// Every release Apple is signing for `model`, newest first; empty if they couldn't be
+    /// looked up (offline, unknown model, …). Usually just the latest for iPads, and many
+    /// for Macs, which Apple lets you restore to older macOS versions.
+    static func signed(model: String) async -> [Release] {
         guard !model.isEmpty,
               let name = model.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ","))),
-              let api = URL(string: "https://api.ipsw.me/v4/device/\(name)?type=ipsw") else { return nil }
+              let api = URL(string: "https://api.ipsw.me/v4/device/\(name)?type=ipsw") else { return [] }
         var request = URLRequest(url: api, timeoutInterval: 10)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let firmwares = json["firmwares"] as? [[String: Any]] else { return nil }
+              let firmwares = json["firmwares"] as? [[String: Any]] else { return [] }
         let releases: [Release] = firmwares.compactMap { f in
             guard f["signed"] as? Bool == true,
                   let link = f["url"] as? String, let url = URL(string: link), isApple(url),
@@ -953,8 +957,12 @@ enum Firmware {
             return Release(model: model, version: f["version"] as? String ?? "", build: f["buildid"] as? String ?? "",
                            url: url, size: size, sha256: sha)
         }
-        // ipsw.me lists newest first; sort anyway, by version number.
-        return releases.max { $0.version.compare($1.version, options: .numeric) == .orderedAscending }
+        // Newest first, by version number, then build ("15.2 (24C2101)" after "15.2 (24C101)").
+        return releases.sorted {
+            let v = $0.version.compare($1.version, options: .numeric)
+            return v == .orderedSame ? $0.build.compare($1.build, options: .numeric) == .orderedDescending
+                                     : v == .orderedDescending
+        }
     }
 
     /// Only download from Apple (apple.com, or its download servers on cdn-apple.com), over HTTPS.
@@ -1710,6 +1718,7 @@ struct RestoreConfirmation: View {
         static let seconds = 10
         @Published var source: Source = .configurator
         @Published var file: URL?
+        @Published var release: Firmware.Release?   // the version DFU Button downloads
         var useFile: Bool { source == .file }
         @Published private(set) var remaining: Int?   // seconds left while counting down
         @Published var authenticating = false          // the Touch ID sheet is up
@@ -1748,7 +1757,7 @@ struct RestoreConfirmation: View {
     private var installs: String {
         switch form.source {
         case .file: "Apple Configurator will install the software in the IPSW file"
-        case .download: "DFU Button will download \(request.system) \(request.latest?.version ?? ""), then Apple Configurator will install it"
+        case .download: "DFU Button will download \(request.system) \(form.release?.version ?? ""), then Apple Configurator will install it"
         case .configurator: "Apple Configurator will install the latest \(request.system)"
         }
     }
@@ -1757,7 +1766,7 @@ struct RestoreConfirmation: View {
     private var confirmed: Model.RestoreRequest {
         var r = request
         r.ipsw = form.useFile ? form.file : nil
-        r.download = form.source == .download ? request.latest : nil
+        r.download = form.source == .download ? form.release : nil
         return r
     }
     private var isMac: Bool { request.system == "macOS" }
@@ -1782,17 +1791,14 @@ struct RestoreConfirmation: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Software").font(.callout.weight(.semibold))
-                Picker("Software", selection: $form.source) {
-                    if let latest = request.latest {
-                        Text("\(request.system) \(latest.version), downloaded by DFU Button (\(latest.isDownloaded ? "already downloaded" : bytes.string(fromByteCount: latest.size)))")
-                            .tag(Source.download)
-                    }
-                    Text("Latest \(request.system) from Apple (Apple Configurator downloads it)").tag(Source.configurator)
-                    Text("An IPSW file on this Mac").tag(Source.file)
+                // One radio button per choice (all bound to the same selection), so each
+                // choice's details sit right under it.
+                if !request.releases.isEmpty {
+                    radio("\(request.system), downloaded by DFU Button", .download)
+                    if form.source == .download { versionChoice }
                 }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-                .disabled(form.counting)
+                radio("Latest \(request.system) from Apple (Apple Configurator downloads it)", .configurator)
+                radio("An IPSW file on this Mac", .file)
 
                 if form.useFile {
                     HStack {
@@ -1871,8 +1877,60 @@ struct RestoreConfirmation: View {
         .padding(20)
         .frame(width: 420)
         .onExitCommand(perform: form.counting ? { form.stopCountdown() } : nil)   // Escape stops the countdown
-        .onAppear { if request.latest != nil { form.source = .download } }
+        .onAppear {
+            form.release = request.releases.first
+            if form.release != nil { form.source = .download }
+        }
         .onDisappear { form.stopCountdown() }
+    }
+
+    private func radio(_ title: String, _ source: Source) -> some View {
+        Picker(title, selection: $form.source) { Text(title).tag(source) }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            .disabled(form.counting)
+    }
+
+    /// Which signed version DFU Button downloads: a menu, grouped by major version, when
+    /// Apple signs more than one (Macs); just the version otherwise (iPads).
+    @ViewBuilder private var versionChoice: some View {
+        let releases = request.releases
+        let majors = releases.map(\.major).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        VStack(alignment: .leading, spacing: 4) {
+            if releases.count > 1 {
+                Picker("Version", selection: $form.release) {
+                    ForEach(majors, id: \.self) { major in
+                        Section("\(request.system) \(major)") {
+                            ForEach(releases.filter { $0.major == major }, id: \.self) { r in
+                                Text(label(r)).tag(Optional(r))
+                            }
+                        }
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(form.counting)
+                Text("\(releases.count) versions are signed by Apple for the \(request.model). Older versions erase the device the same way.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let r = releases.first {
+                Text(label(r))
+                Text("This is the only version Apple signs for the \(request.model) right now.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, 20)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// "macOS 27.2.1 (26B131) · 25.6 GB · Latest", or "· Downloaded".
+    private func label(_ r: Firmware.Release) -> String {
+        var parts = ["\(request.system) \(r.version) (\(r.build))",
+                     r.isDownloaded ? "Downloaded" : bytes.string(fromByteCount: r.size)]
+        if r == request.releases.first { parts.append("Latest") }
+        return parts.joined(separator: " · ")
     }
 
     /// Where to get an IPSW: Mist for macOS; Apple's own files for iPadOS (Mist is macOS-only).
