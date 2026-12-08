@@ -456,15 +456,10 @@ final class Model: ObservableObject {
     func stopDownload() { downloadControl?.stop() }
 
     /// Runs after the confirmation: Touch ID, then Apple Configurator's restore.
+    /// Runs after the confirmation sheet, where Touch ID and the countdown already happened.
     func startRestore(_ r: RestoreRequest) {
         restoreRequest = nil
         Task {
-            let auth = await UserPresence.confirm("erase and restore the \(r.name)")
-            guard auth.ok else {
-                self.phase = auth.message == "Cancelled." ? .idle : .failure
-                self.message = auth.message
-                return
-            }
             Notifier.requestPermission()   // asked once, the first time you restore
             // Keep the Mac awake: a download and restore can take an hour.
             let activity = ProcessInfo.processInfo.beginActivity(
@@ -1699,8 +1694,8 @@ struct ContentView: View {
 }
 
 /// Confirmation for Erase and Restore: says exactly what will happen, lets you pick the
-/// software (latest from Apple, or a local IPSW file), then counts down 10 seconds,
-/// which you can stop, before Touch ID.
+/// software (DFU Button's download, the latest from Apple, or a local IPSW file), asks for
+/// Touch ID, then counts down 10 seconds, which you can stop, before the restore starts.
 struct RestoreConfirmation: View {
     let request: Model.RestoreRequest
     let cancel: () -> Void
@@ -1717,6 +1712,8 @@ struct RestoreConfirmation: View {
         @Published var file: URL?
         var useFile: Bool { source == .file }
         @Published private(set) var remaining: Int?   // seconds left while counting down
+        @Published var authenticating = false          // the Touch ID sheet is up
+        @Published var authError: String?
         private var timer: Timer?
 
         var counting: Bool { remaining != nil }
@@ -1826,13 +1823,17 @@ struct RestoreConfirmation: View {
 
             if let left = form.remaining {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Erasing the \(request.name) in \(left)… Click Stop to change your mind.")
+                    Text("Confirmed. Erasing the \(request.name) in \(left)… Click Stop to change your mind.")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.red)
                         .monospacedDigit()
                     ProgressView(value: Double(Form.seconds - left), total: Double(Form.seconds))
                         .tint(.red)
                 }
+            }
+
+            if let why = form.authError {
+                Text(why).font(.callout).foregroundStyle(.red)
             }
 
             // One choice at a time: Cancel / Erase and Restore, then only Stop while
@@ -1847,11 +1848,23 @@ struct RestoreConfirmation: View {
                 } else {
                     Button("Cancel", role: .cancel, action: cancel)
                         .keyboardShortcut(.cancelAction)
+                    // Touch ID first, then the countdown: once it reaches zero, the restore
+                    // starts without another prompt, so you can walk away.
                     Button("Erase and Restore", role: .destructive) {
                         let r = confirmed
-                        form.startCountdown { confirm(r) }
+                        form.authError = nil
+                        form.authenticating = true
+                        Task { @MainActor in
+                            let auth = await UserPresence.confirm("erase and restore the \(request.name)")
+                            form.authenticating = false
+                            if auth.ok {
+                                form.startCountdown { confirm(r) }
+                            } else if auth.message != "Cancelled." {
+                                form.authError = auth.message
+                            }
+                        }
                     }
-                    .disabled(!ready)
+                    .disabled(!ready || form.authenticating)
                 }
             }
         }
