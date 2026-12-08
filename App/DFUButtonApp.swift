@@ -923,16 +923,38 @@ enum Firmware {
         let size: Int64
         let sha256: String      // lowercase hex
         var fileName: String { url.lastPathComponent }
-        var file: URL { Firmware.folder.appendingPathComponent(fileName) }
-        var partial: URL { Firmware.folder.appendingPathComponent(fileName + ".download") }
+        var file: URL { file(in: Firmware.folder) }
+        func file(in dir: URL) -> URL { dir.appendingPathComponent(fileName) }
+        func partial(in dir: URL) -> URL { dir.appendingPathComponent(fileName + ".download") }
         /// Already downloaded and checked (its checksum is checked again before each restore).
         var isDownloaded: Bool { Firmware.fileSize(file) == size }
         var major: String { String(version.split(separator: ".").first ?? "") }
     }
 
-    static var folder: URL {
+    /// UserDefaults key for the folder chosen in Settings → General; unset means the default.
+    static let folderKey = "DownloadFolder"
+
+    static var defaultFolder: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads/DFU Button", isDirectory: true)
     }
+
+    /// Where downloaded software is kept: the folder chosen in Settings, or Downloads › DFU Button.
+    static var folder: URL {
+        if let path = UserDefaults.standard.string(forKey: folderKey), !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return defaultFolder
+    }
+
+    static var usesDefaultFolder: Bool { folder.standardizedFileURL.path == defaultFolder.standardizedFileURL.path }
+
+    /// The folder as people see it: "Downloads › DFU Button", or a path like "/Volumes/Lab/IPSW".
+    static func displayName(_ dir: URL) -> String {
+        if dir.standardizedFileURL.path == defaultFolder.standardizedFileURL.path { return "Downloads › DFU Button" }
+        return (dir.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    static var folderName: String { displayName(folder) }
 
     /// Every release Apple is signing for `model`, newest first; empty if they couldn't be
     /// looked up (offline, unknown model, …). Usually just the latest for iPads, and many
@@ -1012,34 +1034,52 @@ enum Firmware {
         gb.countStyle = .file
         let label = "\(r.model.hasPrefix("Mac") ? "macOS" : r.model.hasPrefix("iPad") ? "iPadOS" : "the software") \(r.version)"
 
-        do {
-            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        } catch {
-            return .failure(.failed("DFU Button couldn't create the Downloads › DFU Button folder. If you didn't allow access to Downloads, allow it in System Settings → Privacy & Security → Files and Folders."))
+        // The folder is fixed for this download, so changing the setting while it runs
+        // can't split it between two places.
+        let dir = folder, isDefault = usesDefaultFolder, name = displayName(dir)
+        let file = r.file(in: dir), partial = r.partial(in: dir)
+        let access = isDefault
+            ? "If you didn't allow access to Downloads, allow it in System Settings → Privacy & Security → Files and Folders."
+            : "Check that DFU Button may use it (System Settings → Privacy & Security → Files and Folders), or choose another folder in Settings → General."
+        log.note("Download folder: \(dir.path)")
+
+        if isDefault {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            } catch {
+                return .failure(.failed("DFU Button couldn't create the Downloads › DFU Button folder. \(access)"))
+            }
+        } else {
+            // A chosen folder isn't created: if it's missing, its disk may not be connected,
+            // and creating it would put the download somewhere else.
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+                return .failure(.failed("The download folder, \(name), isn't available. If it's on a disk that isn't connected, connect it, or choose another folder in Settings → General. Nothing was erased."))
+            }
         }
 
-        if fileSize(r.file) == r.size {
-            log.note("Using \(r.file.path), downloaded before.")
+        if fileSize(file) == r.size {
+            log.note("Using \(file.path), downloaded before.")
         } else {
             // A partial file bigger than the release is damaged: start over.
-            if let have = fileSize(r.partial), have > r.size { try? fm.removeItem(at: r.partial) }
-            if !fm.fileExists(atPath: r.partial.path), !fm.createFile(atPath: r.partial.path, contents: nil) {
-                return .failure(.failed("DFU Button couldn't save to Downloads › DFU Button. If you didn't allow access to Downloads, allow it in System Settings → Privacy & Security → Files and Folders."))
+            if let have = fileSize(partial), have > r.size { try? fm.removeItem(at: partial) }
+            if !fm.fileExists(atPath: partial.path), !fm.createFile(atPath: partial.path, contents: nil) {
+                return .failure(.failed("DFU Button couldn't save to \(name). \(access)"))
             }
-            let have = fileSize(r.partial) ?? 0
+            let have = fileSize(partial) ?? 0
             let needed = r.size - have + (2 << 30)   // plus room to spare
-            if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            if let free = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage, free < needed {
                 return .failure(.failed("There isn't enough free space to download \(label): it needs \(gb.string(fromByteCount: needed)), and \(gb.string(fromByteCount: free)) is free."))
             }
-            log.note("Downloading \(r.url.absoluteString) (\(r.size) bytes) to \(r.partial.path)" +
+            log.note("Downloading \(r.url.absoluteString) (\(r.size) bytes) to \(partial.path)" +
                      (have > 0 ? ", resuming at \(have) bytes" : ""))
 
             var attempt = 0, stalls = 0
-            while (fileSize(r.partial) ?? 0) < r.size {
+            while (fileSize(partial) ?? 0) < r.size {
                 if control.isStopped { return .failure(.stopped) }
                 attempt += 1
-                let before = fileSize(r.partial) ?? 0
+                let before = fileSize(partial) ?? 0
                 // Resume where the file ends. A connection slower than 2 MB/s for 20 seconds
                 // is dropped and a new one made: one slow connection to Apple's servers can
                 // be 500 times slower than the next.
@@ -1048,7 +1088,7 @@ enum Firmware {
                 p.arguments = ["--fail", "--location", "--silent", "--show-error",
                                "--proto", "=https", "--proto-redir", "=https",
                                "--connect-timeout", "20", "--speed-limit", "2000000", "--speed-time", "20",
-                               "--continue-at", "-", "--output", r.partial.path, r.url.absoluteString]
+                               "--continue-at", "-", "--output", partial.path, r.url.absoluteString]
                 let err = Pipe()
                 p.standardOutput = FileHandle.nullDevice
                 p.standardError = err
@@ -1059,7 +1099,7 @@ enum Firmware {
                 var last = (bytes: before, at: Date()), speed = 0.0
                 while p.isRunning {
                     Thread.sleep(forTimeInterval: 1)
-                    let now = fileSize(r.partial) ?? 0, t = Date()
+                    let now = fileSize(partial) ?? 0, t = Date()
                     let dt = t.timeIntervalSince(last.at)
                     if dt > 0 { speed = speed == 0 ? Double(now - last.bytes) / dt : speed * 0.7 + Double(now - last.bytes) / dt * 0.3 }
                     last = (now, t)
@@ -1069,13 +1109,13 @@ enum Firmware {
                 }
                 let message = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let after = fileSize(r.partial) ?? 0
+                let after = fileSize(partial) ?? 0
                 log.note("Attempt \(attempt): curl exited \(p.terminationStatus) at \(after) bytes" +
                          (message.isEmpty ? "" : ": \(message)"))
                 if control.isStopped { return .failure(.stopped) }
-                if after > r.size { try? fm.removeItem(at: r.partial); fm.createFile(atPath: r.partial.path, contents: nil) }
+                if after > r.size { try? fm.removeItem(at: partial); fm.createFile(atPath: partial.path, contents: nil) }
                 if p.terminationStatus == 23 {
-                    return .failure(.failed("DFU Button couldn't write the download to Downloads › DFU Button. Check that there's space, and that DFU Button may use the Downloads folder (System Settings → Privacy & Security → Files and Folders)."))
+                    return .failure(.failed("DFU Button couldn't write the download to \(name). Check that there's space. \(access)"))
                 }
                 stalls = after > before ? 0 : stalls + 1
                 if stalls >= 6 {
@@ -1090,7 +1130,7 @@ enum Firmware {
         }
 
         // Check the checksum: the downloaded file, or the one from before.
-        let candidate = fileSize(r.file) == r.size ? r.file : r.partial
+        let candidate = fileSize(file) == r.size ? file : partial
         onUpdate("Checking the download…", 0)
         guard let digest = sha256(of: candidate, total: r.size, control: control, onProgress: { f in
             onUpdate("Checking the download…", f)
@@ -1102,14 +1142,14 @@ enum Firmware {
             try? fm.removeItem(at: candidate)
             return .failure(.failed("The download was damaged: its checksum doesn't match Apple's. It has been deleted; try again to download it afresh. Nothing was erased."))
         }
-        if candidate == r.partial {
-            try? fm.removeItem(at: r.file)
-            do { try fm.moveItem(at: r.partial, to: r.file) } catch {
+        if candidate == partial {
+            try? fm.removeItem(at: file)
+            do { try fm.moveItem(at: partial, to: file) } catch {
                 return .failure(.failed("DFU Button couldn't rename the finished download: \(error.localizedDescription)"))
             }
         }
-        log.note("Checked: \(r.file.path)")
-        return .success(r.file)
+        log.note("Checked: \(file.path)")
+        return .success(file)
     }
 
     /// SHA-256 as lowercase hex, or nil if the file can't be read or `control` stopped it.
@@ -1138,8 +1178,16 @@ enum Firmware {
     }
 
     @MainActor static func openFolder() {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(folder)
+        let dir = folder
+        if usesDefaultFolder { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        if FileManager.default.fileExists(atPath: dir.path) {
+            NSWorkspace.shared.open(dir)
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "The download folder isn't available"
+            alert.informativeText = "\(displayName(dir)) doesn't exist. If it's on a disk that isn't connected, connect it, or choose another folder in Settings → General."
+            alert.runModal()
+        }
     }
 }
 
@@ -1817,7 +1865,7 @@ struct RestoreConfirmation: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label("Activation Lock stays on. To set it up again you'll need its Apple Account, or your MDM's bypass code. Devices in Apple Business Manager re-enroll in your MDM.", systemImage: "lock")
                 if form.source == .download {
-                    Label("DFU Button downloads it from Apple, resumes if the connection drops, and checks it against Apple's checksum before anything is erased. It's kept in Downloads › DFU Button for next time.", systemImage: "arrow.down.circle")
+                    Label("DFU Button downloads it from Apple, resumes if the connection drops, and checks it against Apple's checksum before anything is erased. It's kept in \(Firmware.folderName) for next time.", systemImage: "arrow.down.circle")
                 } else if form.source == .configurator {
                     Label("If the software isn't downloaded yet, Apple Configurator downloads it first (several GB). On a slow connection, use an IPSW file instead.", systemImage: "arrow.down.circle")
                 }
@@ -2687,6 +2735,7 @@ struct JamfSettingsView: View {
 
 struct SettingsView: View {
     @AppStorage(UpdateChecker.autoKey) private var autoUpdates = true
+    @AppStorage(Firmware.folderKey) private var downloadFolder = ""
 
     var body: some View {
         TabView {
@@ -2695,7 +2744,27 @@ struct SettingsView: View {
                 Text("Once a day, DFU Button asks GitHub whether a newer version has been released.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Button("Check Now") { UpdateChecker.shared.check(manual: true) }
+
+                Divider().padding(.vertical, 6)
+
+                Text("Downloaded software")
+                    .fontWeight(.semibold)
+                Label(Firmware.displayName(folderURL), systemImage: "folder")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(folderURL.path)
+                HStack {
+                    Button("Choose…") { choose() }
+                    Button("Show in Finder") { Firmware.openFolder() }
+                    Button("Use Default") { downloadFolder = "" }
+                        .disabled(downloadFolder.isEmpty)
+                }
+                Text("Where DFU Button keeps the software it downloads for Erase and Restore. Files already downloaded stay where they are: to keep using them, move them to the new folder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(20)
             .tabItem { Label("General", systemImage: "gearshape") }
@@ -2704,5 +2773,24 @@ struct SettingsView: View {
                 .tabItem { Label("Jamf Pro", systemImage: "building.2") }
         }
         .frame(width: 460)
+    }
+
+    private var folderURL: URL {
+        downloadFolder.isEmpty ? Firmware.defaultFolder : URL(fileURLWithPath: downloadFolder, isDirectory: true)
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose where DFU Button keeps the software it downloads. IPSW files are 10–26 GB each."
+        let current = folderURL
+        panel.directoryURL = FileManager.default.fileExists(atPath: current.path) ? current : current.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // Choosing the default folder itself is the same as Use Default.
+        downloadFolder = url.standardizedFileURL.path == Firmware.defaultFolder.standardizedFileURL.path ? "" : url.path
     }
 }
