@@ -26,7 +26,7 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
    - **Open Apple Configurator**
    - **Exit DFU and Restart**. Only that device is restarted.
    - **Erase and Restore…**. This needs Apple Configurator. It wipes the device and installs a fresh OS. It asks for Touch ID first, then counts down 10 seconds, which you can stop, then starts without another prompt. For the software, choose one of these:
-     - any version Apple still signs for the model, downloaded by DFU Button from Apple itself. For Macs that's usually dozens of macOS versions, in a menu; for iPads, usually just the latest. The download resumes if the connection drops, reconnects if it's slow, and checks the checksum before anything is erased.
+     - any version Apple still signs for the model, downloaded by DFU Button from Apple itself. For Macs that's usually dozens of macOS versions, in a menu; for iPads, usually just the latest. The download resumes if the connection drops, reconnects if it's slow, and checks the checksum before anything is erased. Files are kept in **Downloads › DFU Button**, or a folder you choose in **Settings → General**.
      - the latest release, downloaded by Apple Configurator.
      - an IPSW file you choose.
 
@@ -49,6 +49,10 @@ If you use Jamf Pro, add a read-only API client in **DFU Button → Settings →
 
 DFU Button checks GitHub once a day for a new release and shows a banner when there is one. Turn this off in **Settings → General**, or check by hand with **DFU Button → Check for Updates…**.
 
+### Download folder
+
+DFU Button keeps the software it downloads in **Downloads › DFU Button**. To use another folder, such as an external disk with more room, click **Choose…** in **Settings → General**. **Use Default** goes back to Downloads › DFU Button. Files already downloaded stay where they are.
+
 ## Uninstall
 
 First choose **DFU Button → Remove Privileged Helper…** from the menu bar. Then paste this into Terminal:
@@ -60,7 +64,7 @@ osascript -e 'quit app "DFU Button"' 2>/dev/null; sudo launchctl bootout system/
 The command does the following:
 - quits the app and unloads the helper;
 - permanently deletes the app;
-- removes its preferences, restore logs and downloaded IPSW files, and the Jamf Pro secret from your keychain. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
+- removes its preferences, restore logs and the IPSW files in Downloads › DFU Button, and the Jamf Pro secret from your keychain. If you chose another download folder, delete its IPSW files yourself. See [Uninstalling](https://github.com/cmoranhbs/DFU-Button/wiki/Uninstalling) for details.
 
 ## Network use
 
