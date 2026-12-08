@@ -11,7 +11,7 @@ One button to restart a USB-C-connected **Apple Silicon Mac or iPad** in **DFU m
 
 ## Install
 
-Download the notarized DMG for the latest version, **1.5**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
+Download the notarized DMG for the latest version, **1.5.1**, from [**Releases**](https://github.com/cmoranhbs/DFU-Button/releases/latest), and drag **DFU Button** to **Applications**. The DMG's **Licenses** folder has the license texts.
 
 On first launch, a **setup checklist** shows anything that still needs your attention, such as approving the helper or installing Apple Configurator, with a button to fix each one. Reopen it any time from **Help → Setup Checklist**.
 
@@ -25,8 +25,8 @@ You need an Apple Silicon Mac running macOS 14 or later. The target can be an Ap
 3. Once the device is in DFU mode, the DFU panel (right) offers:
    - **Open Apple Configurator**
    - **Exit DFU and Restart**. Only that device is restarted.
-   - **Erase and Restore…**. This needs Apple Configurator. It wipes the device and installs a fresh OS, after a 10-second countdown you can stop and a Touch ID check. For the software, choose one of these:
-     - the latest signed release, which DFU Button downloads from Apple itself. It resumes if the connection drops, reconnects if it's slow, and checks the checksum before anything is erased.
+   - **Erase and Restore…**. This needs Apple Configurator. It wipes the device and installs a fresh OS. It asks for Touch ID first, then counts down 10 seconds, which you can stop, then starts without another prompt. For the software, choose one of these:
+     - any version Apple still signs for the model, downloaded by DFU Button from Apple itself. For Macs that's usually dozens of macOS versions, in a menu; for iPads, usually just the latest. The download resumes if the connection drops, reconnects if it's slow, and checks the checksum before anything is erased.
      - the latest release, downloaded by Apple Configurator.
      - an IPSW file you choose.
 
@@ -89,7 +89,7 @@ The hardware work runs in a small root helper registered with `SMAppService`:
 That makes an ad-hoc build. It asks for an admin password instead of using the helper.
 
 ```bash
-VERSION=1.5 ./release.sh
+VERSION=1.5.1 ./release.sh
 ```
 
 That makes a signed, notarized DMG with a **Licenses** folder; the app also carries both licenses in `Contents/Resources`. It needs a Developer ID Application certificate and a `notarytool` keychain profile named `DFUButton`.
